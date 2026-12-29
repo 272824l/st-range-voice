@@ -1139,7 +1139,6 @@ ${dialogueLangRule}
         <div class="srv-player-status">0/0</div>
       </div>
       <div class="srv-player-text">正在处理选中文本...</div>
-      <div class="srv-player-cue" style="display:none;"></div>
       <div class="srv-player-controls">
         <button type="button" class="srv-ctrl-btn" data-act="prev">上一句</button>
         <button type="button" class="srv-ctrl-btn primary" data-act="toggle">暂停</button>
@@ -1217,7 +1216,7 @@ ${dialogueLangRule}
     return el;
   }
 
-  function updatePlayerUI(session, meta, status, mainText, subText = '', cueText = undefined) {
+  function updatePlayerUI(session, meta, status, mainText, subText = '') {
     if (!session.playerEl) return;
     if (meta !== null) session.playerEl.querySelector('.srv-player-meta').textContent = meta;
     if (status !== null) session.playerEl.querySelector('.srv-player-status').textContent = status;
@@ -1229,21 +1228,6 @@ ${dialogueLangRule}
         sub.className = 'srv-player-sub';
         sub.textContent = subText;
         box.appendChild(sub);
-      }
-    }
-    if (cueText !== undefined) {
-      const cueEl = session.playerEl.querySelector('.srv-player-cue');
-      if (cueEl) {
-        const cleanCue = String(cueText || '').trim();
-        if (cleanCue && getSettings().enableInstructions !== false) {
-          cueEl.textContent = `腔调：${cleanCue}`;
-          cueEl.title = cleanCue;
-          cueEl.style.display = 'block';
-        } else {
-          cueEl.textContent = '';
-          cueEl.title = '';
-          cueEl.style.display = 'none';
-        }
       }
     }
     const toggleBtn = session.playerEl.querySelector('button[data-act="toggle"]');
@@ -1294,8 +1278,7 @@ ${dialogueLangRule}
       `${seg.voice} (${seg.type === 'narration' ? '旁白' : (seg.type === 'raw' ? '直读' : '对白')})`,
       `第 ${idx + 1}/${session.segments.length} 句 · 已就绪 ${readyCount}`,
       seg.src || seg.text,
-      seg.type === 'dialogue' ? seg.text : '',
-      seg.instructions || ''
+      seg.type === 'dialogue' ? seg.text : ''
     );
 
     while (!session.audioUrls[idx] && !session.failedFlags[idx] && !session.aborted && session.playSeq === mySeq) {
@@ -1484,8 +1467,7 @@ ${dialogueLangRule}
         `${chosenVoice}${modeTag} · ${concurrency}路并发`,
         `合成中 0/${segments.length}`,
         segments[0].src || segments[0].text,
-        segments[0].type === 'dialogue' ? segments[0].text : '',
-        segments[0].instructions || ''
+        segments[0].type === 'dialogue' ? segments[0].text : ''
       );
 
       let startedPlayback = false;
@@ -1978,9 +1960,13 @@ ${dialogueLangRule}
       narrationVoice: cfg.defaultNarrationVoice || '纳西妲_中配',
       items: [],
       wordData: buildWordChunks(rawText),
-      startIdx: -1,
-      endIdx: -1,
-      pickStep: 0,
+      // 多选状态：选段/选句用 Set 自由跳选；精准选词支持叠加多块区间
+      selectedSet: new Set(),
+      chunkUndoStack: [],
+      wordRanges: [],
+      wordAnchor: null,
+      activeRangeIdx: -1,
+      wordUndoStack: [],
     };
 
     const overlay = document.createElement('div');
@@ -2001,18 +1987,19 @@ ${dialogueLangRule}
               <button type="button" class="srv-seg-btn" data-val="sentence">选句</button>
               <button type="button" class="srv-seg-btn" data-val="word">精准选词</button>
             </div>
+            <button type="button" class="srv-mini-btn" data-quick="undo">撤销</button>
             <button type="button" class="srv-mini-btn" data-quick="last3">最后3段</button>
             <button type="button" class="srv-mini-btn" data-quick="all">全选</button>
             <button type="button" class="srv-mini-btn" data-quick="clear">清空</button>
           </div>
           <div class="srv-hint-bar">
-            <span class="srv-hint-text">点一下选起点，再点一下选终点（滑屏不误触）</span>
+            <span class="srv-hint-text">支持多选：直接点选要朗读的内容（滑屏不误触）</span>
             <span class="srv-count-text">未选中</span>
           </div>
           <div class="srv-body"></div>
           <div class="srv-nudge-bar" style="display:none;">
             <div class="srv-nudge-group">
-              <span>起点:</span>
+              <span>当前块起点:</span>
               <button type="button" class="srv-mini-btn" data-nudge="start:-5">-5</button>
               <button type="button" class="srv-mini-btn" data-nudge="start:-1">-1</button>
               <button type="button" class="srv-mini-btn" data-nudge="start:1">+1</button>
@@ -2111,45 +2098,100 @@ ${dialogueLangRule}
       }
     });
 
+    function mergeWordRanges(ranges) {
+      const sorted = ranges
+        .filter((r) => r && Number.isFinite(r.start) && Number.isFinite(r.end))
+        .map((r) => ({ start: Math.min(r.start, r.end), end: Math.max(r.start, r.end) }))
+        .sort((a, b) => a.start - b.start || a.end - b.end);
+      const merged = [];
+      for (const r of sorted) {
+        const last = merged[merged.length - 1];
+        if (last && r.start <= last.end + 1) {
+          last.end = Math.max(last.end, r.end);
+        } else {
+          merged.push({ ...r });
+        }
+      }
+      return merged;
+    }
+
+    function getEffectiveWordRanges() {
+      const list = [...state.wordRanges];
+      if (state.wordAnchor) list.push({ ...state.wordAnchor });
+      return mergeWordRanges(list);
+    }
+
     function getSelectedText() {
-      if (state.startIdx < 0 || state.endIdx < 0) return '';
-      const a = Math.min(state.startIdx, state.endIdx);
-      const b = Math.max(state.startIdx, state.endIdx);
-      if (state.selectMode === 'word') return state.wordData.joined.slice(a, b + 1).trim();
-      return state.items.slice(a, b + 1).join('\n').trim();
+      if (state.selectMode === 'word') {
+        const ranges = getEffectiveWordRanges();
+        if (!ranges.length) return '';
+        return ranges
+          .map((r) => state.wordData.joined.slice(r.start, r.end + 1).trim())
+          .filter(Boolean)
+          .join('\n')
+          .trim();
+      }
+      if (!state.selectedSet.size) return '';
+      const idxs = Array.from(state.selectedSet).sort((a, b) => a - b);
+      return idxs
+        .map((i) => state.items[i])
+        .filter(Boolean)
+        .join('\n')
+        .trim();
     }
 
     function updateSelectionVisuals() {
-      const hasRange = state.startIdx >= 0 && state.endIdx >= 0;
-      const a = hasRange ? Math.min(state.startIdx, state.endIdx) : -1;
-      const b = hasRange ? Math.max(state.startIdx, state.endIdx) : -1;
-
       if (state.selectMode === 'word') {
+        const ranges = getEffectiveWordRanges();
         bodyEl.querySelectorAll('.srv-tok').forEach((n) => {
           const s = Number(n.dataset.start);
           const e = Number(n.dataset.end);
-          n.classList.toggle('in-range', hasRange && e >= a && s <= b);
-          n.classList.toggle('is-start', hasRange && s <= a && e >= a);
-          n.classList.toggle('is-end', hasRange && s <= b && e >= b);
+          let inRange = false;
+          let isStart = false;
+          let isEnd = false;
+          for (const r of ranges) {
+            if (e >= r.start && s <= r.end) {
+              inRange = true;
+              if (s <= r.start && e >= r.start) isStart = true;
+              if (s <= r.end && e >= r.end) isEnd = true;
+              break;
+            }
+          }
+          n.classList.toggle('in-range', inRange);
+          n.classList.toggle('is-start', isStart);
+          n.classList.toggle('is-end', isEnd);
         });
       } else {
         bodyEl.querySelectorAll('.srv-chunk').forEach((n) => {
           const i = Number(n.dataset.idx);
-          n.classList.toggle('in-range', hasRange && i >= a && i <= b);
-          n.classList.toggle('is-edge', hasRange && (i === a || i === b));
+          const active = state.selectedSet.has(i);
+          n.classList.toggle('in-range', active);
+          n.classList.toggle('is-edge', active);
         });
       }
 
       const txt = getSelectedText();
       if (txt) {
-        const unitLabel = state.selectMode === 'sentence' ? '句' : '段';
-        countText.textContent = state.selectMode === 'word' ? `已选 ${txt.length} 字` : `已选 ${b - a + 1} ${unitLabel} · ${txt.length} 字`;
-        hintText.textContent = state.pickStep === 1 ? '已选起点：再点另一处确定终点，或直接点击生成' : '范围已就绪，点击下方开始生成语音';
+        if (state.selectMode === 'word') {
+          const blockCnt = getEffectiveWordRanges().length;
+          countText.textContent = `已选 ${blockCnt} 块 · ${txt.length} 字`;
+          hintText.textContent = state.wordAnchor
+            ? '已选起点：再点一处封口此块（保留前块），或直接生成'
+            : '可继续点选叠加下一块，点已选块可取消该块';
+          goBtn.textContent = `生成并播放选中范围（${blockCnt} 块 · ${txt.length} 字）`;
+        } else {
+          const unitLabel = state.selectMode === 'sentence' ? '句' : '段';
+          const cnt = state.selectedSet.size;
+          countText.textContent = `已选 ${cnt} ${unitLabel} · ${txt.length} 字`;
+          hintText.textContent = `多选模式：点击继续增选或取消任意${unitLabel}`;
+          goBtn.textContent = `生成并播放选中范围（${cnt} ${unitLabel} · ${txt.length} 字）`;
+        }
         goBtn.disabled = false;
-        goBtn.textContent = `生成并播放选中范围（${txt.length} 字）`;
       } else {
         countText.textContent = '未选中';
-        hintText.textContent = '点一下选起点，再点一下选终点（滑屏不误触）';
+        hintText.textContent = state.selectMode === 'word'
+          ? '点起点再点终点圈出 1 块，可连续叠加多块（滑屏不误触）'
+          : `点击任意${state.selectMode === 'sentence' ? '句子' : '段落'}自由多选（滑屏不误触）`;
         goBtn.disabled = true;
         goBtn.textContent = '请先点选文本范围';
       }
@@ -2161,9 +2203,12 @@ ${dialogueLangRule}
       });
       nudgeBar.style.display = state.selectMode === 'word' ? 'flex' : 'none';
       bodyEl.innerHTML = '';
-      state.startIdx = -1;
-      state.endIdx = -1;
-      state.pickStep = 0;
+      state.selectedSet.clear();
+      state.chunkUndoStack = [];
+      state.wordRanges = [];
+      state.wordAnchor = null;
+      state.activeRangeIdx = -1;
+      state.wordUndoStack = [];
 
       if (state.selectMode === 'word') {
         const wrap = document.createElement('div');
@@ -2204,6 +2249,14 @@ ${dialogueLangRule}
       updateSelectionVisuals();
     }
 
+    function pushWordUndo() {
+      state.wordUndoStack.push({
+        ranges: state.wordRanges.map((r) => ({ ...r })),
+        activeRangeIdx: state.activeRangeIdx,
+      });
+      if (state.wordUndoStack.length > 30) state.wordUndoStack.shift();
+    }
+
     let pointerStartX = 0;
     let pointerStartY = 0;
     bodyEl.addEventListener('pointerdown', (e) => { pointerStartX = e.clientX; pointerStartY = e.clientY; });
@@ -2215,13 +2268,33 @@ ${dialogueLangRule}
         const s = Number(target.dataset.start);
         const en = Number(target.dataset.end);
         if (!Number.isFinite(s) || !Number.isFinite(en)) return;
-        if (state.pickStep === 0) { state.startIdx = s; state.endIdx = en; state.pickStep = 1; }
-        else { if (en < state.startIdx) state.startIdx = s; else state.endIdx = en; state.pickStep = 0; }
+        if (!state.wordAnchor) {
+          // 若点在已选好的某块内，直接取消该块；否则开启新的一块选区（保留前面所有选区）
+          const hitIdx = state.wordRanges.findIndex((r) => en >= r.start && s <= r.end);
+          if (hitIdx !== -1) {
+            pushWordUndo();
+            state.wordRanges.splice(hitIdx, 1);
+            state.activeRangeIdx = state.wordRanges.length - 1;
+          } else {
+            state.wordAnchor = { start: s, end: en };
+          }
+        } else {
+          pushWordUndo();
+          const newBlock = {
+            start: Math.min(state.wordAnchor.start, s),
+            end: Math.max(state.wordAnchor.end, en),
+          };
+          state.wordRanges = mergeWordRanges([...state.wordRanges, newBlock]);
+          state.activeRangeIdx = state.wordRanges.findIndex((r) => r.start <= newBlock.start && r.end >= newBlock.end);
+          state.wordAnchor = null;
+        }
       } else {
         const idx = Number(target.dataset.idx);
         if (!Number.isFinite(idx)) return;
-        if (state.pickStep === 0) { state.startIdx = idx; state.endIdx = idx; state.pickStep = 1; }
-        else { state.endIdx = idx; state.pickStep = 0; }
+        state.chunkUndoStack.push(new Set(state.selectedSet));
+        if (state.chunkUndoStack.length > 30) state.chunkUndoStack.shift();
+        if (state.selectedSet.has(idx)) state.selectedSet.delete(idx);
+        else state.selectedSet.add(idx);
       }
       updateSelectionVisuals();
     });
@@ -2241,12 +2314,49 @@ ${dialogueLangRule}
         const act = quickBtn.dataset.quick;
         const maxLen = state.selectMode === 'word' ? state.wordData.joined.length : state.items.length;
         if (!maxLen) return;
-        if (act === 'all') { state.startIdx = 0; state.endIdx = maxLen - 1; state.pickStep = 0; }
-        else if (act === 'clear') { state.startIdx = -1; state.endIdx = -1; state.pickStep = 0; }
-        else if (act === 'last3') {
-          state.startIdx = state.selectMode === 'word' ? Math.max(0, maxLen - 180) : Math.max(0, maxLen - 3);
-          state.endIdx = maxLen - 1;
-          state.pickStep = 0;
+        if (act === 'undo') {
+          if (state.selectMode === 'word') {
+            if (state.wordAnchor) {
+              state.wordAnchor = null;
+            } else if (state.wordUndoStack.length) {
+              const prev = state.wordUndoStack.pop();
+              state.wordRanges = prev.ranges;
+              state.activeRangeIdx = prev.activeRangeIdx;
+            }
+          } else if (state.chunkUndoStack.length) {
+            state.selectedSet = state.chunkUndoStack.pop();
+          }
+        } else if (act === 'all') {
+          if (state.selectMode === 'word') {
+            pushWordUndo();
+            state.wordAnchor = null;
+            state.wordRanges = [{ start: 0, end: maxLen - 1 }];
+            state.activeRangeIdx = 0;
+          } else {
+            state.chunkUndoStack.push(new Set(state.selectedSet));
+            state.selectedSet = new Set(Array.from({ length: maxLen }, (_, i) => i));
+          }
+        } else if (act === 'clear') {
+          if (state.selectMode === 'word') {
+            if (state.wordRanges.length || state.wordAnchor) pushWordUndo();
+            state.wordAnchor = null;
+            state.wordRanges = [];
+            state.activeRangeIdx = -1;
+          } else {
+            if (state.selectedSet.size) state.chunkUndoStack.push(new Set(state.selectedSet));
+            state.selectedSet.clear();
+          }
+        } else if (act === 'last3') {
+          if (state.selectMode === 'word') {
+            pushWordUndo();
+            state.wordAnchor = null;
+            const block = { start: Math.max(0, maxLen - 180), end: maxLen - 1 };
+            state.wordRanges = mergeWordRanges([...state.wordRanges, block]);
+            state.activeRangeIdx = state.wordRanges.length - 1;
+          } else {
+            state.chunkUndoStack.push(new Set(state.selectedSet));
+            for (let i = Math.max(0, maxLen - 3); i < maxLen; i++) state.selectedSet.add(i);
+          }
           bodyEl.scrollTop = bodyEl.scrollHeight;
         }
         updateSelectionVisuals();
@@ -2258,12 +2368,32 @@ ${dialogueLangRule}
         const delta = Number(deltaStr) || 0;
         const maxIdx = state.wordData.joined.length - 1;
         if (maxIdx < 0) return;
-        if (state.startIdx < 0) { state.startIdx = 0; state.endIdx = Math.min(maxIdx, 40); }
-        let a = Math.min(state.startIdx, state.endIdx);
-        let b = Math.max(state.startIdx, state.endIdx);
-        if (which === 'start') a = Math.max(0, Math.min(b, a + delta));
-        if (which === 'end') b = Math.max(a, Math.min(maxIdx, b + delta));
-        state.startIdx = a; state.endIdx = b; state.pickStep = 0;
+        // 优先微调正在点的起点块；否则微调最近一块已选区间；若全空则新建一块
+        if (state.wordAnchor) {
+          let a = state.wordAnchor.start;
+          let b = state.wordAnchor.end;
+          if (which === 'start') a = Math.max(0, Math.min(b, a + delta));
+          if (which === 'end') b = Math.max(a, Math.min(maxIdx, b + delta));
+          state.wordAnchor = { start: a, end: b };
+        } else {
+          pushWordUndo();
+          if (!state.wordRanges.length) {
+            state.wordRanges = [{ start: 0, end: Math.min(maxIdx, 40) }];
+            state.activeRangeIdx = 0;
+          }
+          const idx = (state.activeRangeIdx >= 0 && state.activeRangeIdx < state.wordRanges.length)
+            ? state.activeRangeIdx
+            : state.wordRanges.length - 1;
+          const targetRange = state.wordRanges[idx];
+          let a = targetRange.start;
+          let b = targetRange.end;
+          if (which === 'start') a = Math.max(0, Math.min(b, a + delta));
+          if (which === 'end') b = Math.max(a, Math.min(maxIdx, b + delta));
+          const updated = { start: a, end: b };
+          state.wordRanges[idx] = updated;
+          state.wordRanges = mergeWordRanges(state.wordRanges);
+          state.activeRangeIdx = state.wordRanges.findIndex((r) => r.start <= updated.start && r.end >= updated.end);
+        }
         updateSelectionVisuals();
       }
     });
@@ -2409,7 +2539,7 @@ ${dialogueLangRule}
       }
     }
     setTimeout(() => { mountSettingsPanel(); refreshAllCacheStatsUI(); }, 1500);
-    console.log('[st-range-voice] loaded v2.2.0');
+    console.log('[st-range-voice] loaded v2.2.1');
   }
 
   function waitForReady(tries = 0) {

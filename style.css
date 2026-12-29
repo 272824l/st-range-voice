@@ -490,16 +490,6 @@
   color: #9ca7bc;
   margin-top: 2px;
 }
-.srv-player-cue {
-  font-size: 11px;
-  line-height: 1.35;
-  color: #7e899f;
-  font-style: italic;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  margin: -2px 0 6px;
-}
 .srv-player-controls {
   display: flex;
   align-items: center;
