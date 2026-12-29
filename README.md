@@ -90,6 +90,12 @@
 
 ---
 
+## 致谢
+
+- 特别感谢 **[Latent Audio](https://audio.latent.moe)** 公益语音服务及其社区帖子（[Discord 公益站发布页](https://discord.com/channels/1134557553011998840/1567024118451413072)），提供免费、高速、支持并发与 `instructions` 声演情绪控制的 OpenAI 兼容 TTS 接口及公开音色托管，使手机端与桌面端零本地部署也能获得极佳语音体验。
+
+---
+
 ## License
 
 本仓库源码采用 [MIT License](LICENSE) 开源（仅覆盖本插件源码，不包含第三方 TTS 服务或其音色资源的权利声明）。
