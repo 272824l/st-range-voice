@@ -10,6 +10,26 @@
   const PLAYER_SCALE_PRESETS = [0.85, 1.0, 1.15];
   const PREFETCH_AHEAD = 6; // 最多超前当前播放位预取 6 句，兼顾流畅与省流量/内存
   const MAX_TTS_SEGMENT_CHARS = 260;
+  const LLM_PACK_MAX_CHARS = 3200; // 尽量整包 1 次发给副 LLM，减少请求次数消耗
+  const LLM_PLAN_CACHE = new Map();
+  const LLM_PLAN_CACHE_MAX = 60;
+
+  function llmPlanCacheGet(key) {
+    if (!LLM_PLAN_CACHE.has(key)) return null;
+    const val = LLM_PLAN_CACHE.get(key);
+    LLM_PLAN_CACHE.delete(key);
+    LLM_PLAN_CACHE.set(key, val);
+    return val;
+  }
+
+  function llmPlanCacheSet(key, val) {
+    if (LLM_PLAN_CACHE.has(key)) LLM_PLAN_CACHE.delete(key);
+    LLM_PLAN_CACHE.set(key, val);
+    while (LLM_PLAN_CACHE.size > LLM_PLAN_CACHE_MAX) {
+      const oldest = LLM_PLAN_CACHE.keys().next().value;
+      LLM_PLAN_CACHE.delete(oldest);
+    }
+  }
 
   // 内置 16 个 Latent Audio 公开已发布音色（11 纯日配 + 5 纯中配）
   const BUILTIN_VOICES = [
@@ -1029,7 +1049,7 @@
     };
   }
 
-  function chunkTextForLLM(text, maxBlockChars = 1100, quotePairs = null) {
+  function chunkTextForLLM(text, maxBlockChars = LLM_PACK_MAX_CHARS, quotePairs = null) {
     const rawParas = splitParagraphs(text);
     const units = [];
     for (const p of rawParas) {
@@ -1159,14 +1179,28 @@
     const quoteStyle = cfg.dialogueQuoteStyle || 'standard_and_corner';
     const customQuotes = String(cfg.customDialogueQuotes || '').trim();
     const quotePairs = getActiveQuotePairs(quoteStyle, customQuotes);
+    // 仅对白模式下，先在前端预提纯出引号对白并合并成紧凑单包，大幅减少副 LLM token 与请求次数
+    let llmInputText = selectedText;
+    let effectiveInsideQuote = Boolean(opts.insideQuoteHint);
+    if (opts.trackMode === 'dialogue_only' && !effectiveInsideQuote && quotePairs.length) {
+      const { spans } = scanQuotedSpans(selectedText, quotePairs, null);
+      const dlgPieces = spans
+        .filter((sp) => sp.isDlg && stripOuterQuotes(sp.text, quotePairs).length > 0)
+        .map((sp) => sp.text.trim())
+        .filter(Boolean);
+      if (dlgPieces.length) {
+        llmInputText = dlgPieces.join('\n');
+        effectiveInsideQuote = true;
+      }
+    }
     const quoteRuleMap = {
       standard_only: '对话格式判定：将中文双引号“...”或英文双引号"..."（含截断的半边引号）包裹的人物发言，以及明显的第一人称口语/呼喊台词均判定为 dialogue；直角引号「...」/『...』若非明显人物发言则按旁白（narration）处理。',
       standard_and_corner: '对话格式判定：将中文双引号“...”/英文双引号"..."以及日式直角引号「...」/『...』包裹的人物发言（含截断的半边引号），以及明显的第一人称口语/呼喊台词，全部判定为 type="dialogue"，切勿误标为 narration！',
       corner_only: '对话格式判定：将日式直角引号「...」或『...』包裹的内容（含截断的半边引号）以及明显人物发言判定为 dialogue，其余叙述内容作为 narration。',
       custom: `对话格式判定：将 ${customQuotes || '“...” 与 「...」/『...』'} 包裹的内容判定为 dialogue，其余叙述内容作为 narration。`,
     };
-    const quoteRule = (opts.insideQuoteHint
-      ? '【重要】用户选中的片段截取自人物对话引号内部，请将其中所有人物说话内容全部判定为 type="dialogue"（绝不可误标为 narration）。'
+    const quoteRule = (effectiveInsideQuote
+      ? '【重要】用户选中的片段全部来自人物对话引号内部，请将其中所有人物说话内容全部判定为 type="dialogue"（绝不可误标为 narration）。'
       : '') + (quoteRuleMap[quoteStyle] || quoteRuleMap.standard_and_corner);
 
     const buildSysPrompt = (lockedVoiceName, carryQuoteHint = false) => {
@@ -1219,7 +1253,7 @@ ${dialogueLangRule}
     const chatUrl = llmUrl.endsWith('/chat/completions') ? llmUrl : `${llmUrl}/chat/completions`;
     const callLLMBlock = async (blockText, lockedVoiceName, extraHint = '', carryQuoteHint = false) => {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 45000);
+      const timeoutId = setTimeout(() => controller.abort(), 65000);
       const onOuterAbort = () => controller.abort();
       signal?.addEventListener('abort', onOuterAbort, { once: true });
       try {
@@ -1233,24 +1267,48 @@ ${dialogueLangRule}
               { role: 'user', content: `请处理以下选中片段：\n\n${blockText}${extraHint}` },
             ],
             temperature: 0.6,
-            max_tokens: 3200,
+            max_tokens: 6500,
             stream: false,
           }),
           signal: controller.signal,
         });
         if (!resp.ok) {
           const body = await resp.text().catch(() => '');
-          throw new Error(`副 LLM HTTP ${resp.status}: ${body.slice(0, 120)}`);
+          const err = new Error(`副 LLM HTTP ${resp.status}: ${body.slice(0, 120)}`);
+          err.httpStatus = resp.status;
+          if (resp.status === 429) {
+            err.noRetry = true;
+            err.shortReason = 'HTTP 429 额度/频率已达上限';
+          } else if (resp.status === 401) {
+            err.noRetry = true;
+            err.shortReason = 'HTTP 401 API Key 无效';
+          } else if (resp.status === 402) {
+            err.noRetry = true;
+            err.shortReason = 'HTTP 402 余额不足';
+          } else if (resp.status === 403) {
+            err.noRetry = true;
+            err.shortReason = 'HTTP 403 无权限/被拦截';
+          } else if (resp.status === 404) {
+            err.noRetry = true;
+            err.shortReason = 'HTTP 404 模型或接口地址不存在';
+          }
+          throw err;
         }
         const data = await resp.json();
         const choice = data?.choices?.[0];
         if (choice?.finish_reason === 'length') {
-          throw new Error('副 LLM 输出超长被截断，请适当缩小选区范围');
+          const err = new Error('副 LLM 输出超长被截断，请适当缩小选区范围');
+          err.shortReason = '输出超长截断';
+          throw err;
         }
         return choice?.message?.content || '';
       } catch (err) {
         if (signal?.aborted) throw err;
-        if (err?.name === 'AbortError') throw new Error('副 LLM 请求超时(45s)');
+        if (err?.name === 'AbortError') {
+          const te = new Error('副 LLM 请求超时(65s)');
+          te.shortReason = '请求超时(65s)';
+          throw te;
+        }
         throw err;
       } finally {
         clearTimeout(timeoutId);
@@ -1295,41 +1353,65 @@ ${dialogueLangRule}
       return obj;
     };
 
-    const blocks = chunkTextForLLM(selectedText, 1100, quotePairs);
+    const blocks = chunkTextForLLM(llmInputText, LLM_PACK_MAX_CHARS, quotePairs);
     let lockedName = fixedVoiceObj ? fixedVoiceObj.name : '';
     let finalVoiceObj = fixedVoiceObj;
     let commitFn = planned?.commit || (() => {});
     let usedOfficialDialogueVoice = false;
     let localFallbackVoice = null;
     let localFallbackNotified = false;
+    let hardLlmFailErr = null;
     const segments = [];
 
     for (let bi = 0; bi < blocks.length; bi++) {
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
       const blk = blocks[bi];
-      const blockHasDlg = Boolean(opts.insideQuoteHint) || hasDialogueQuotes(blk.text, quotePairs, blk.openPair);
+      const blockHasDlg = effectiveInsideQuote || hasDialogueQuotes(blk.text, quotePairs, blk.openPair);
       const allowEmptyOk = opts.trackMode === 'dialogue_only' && blocks.length > 1 && !blockHasDlg;
-      let parsed = null;
-      let lastParseErr = null;
-      try {
-        parsed = parseJsonRobust(await callLLMBlock(blk.text, lockedName, '', Boolean(blk.openPair)));
-        if (!parsed.segments.length && !allowEmptyOk) {
-          throw new Error('segments 为空');
-        }
-      } catch (e1) {
-        if (signal?.aborted) throw e1;
-        lastParseErr = e1;
+      const planCacheKey = [
+        llmModel,
+        opts.trackMode,
+        stylePreset,
+        targetLang,
+        quoteStyle,
+        customQuotes,
+        lockedName || 'auto',
+        effectiveInsideQuote ? 'iq1' : 'iq0',
+        computeTextFingerprint(blk.text, 0),
+      ].join('|');
+
+      let parsed = llmPlanCacheGet(planCacheKey);
+      let lastParseErr = hardLlmFailErr;
+      if (!parsed && !hardLlmFailErr) {
         try {
-          parsed = parseJsonRobust(await callLLMBlock(
-            blk.text,
-            lockedName,
-            '\n\n注意：只输出纯 JSON 对象，且 segments 数组绝不能为空（即使没有引号对话，也必须把文本按原意拆为至少 1 条 narration 或 dialogue 输出）！',
-            Boolean(blk.openPair)
-          ));
-        } catch (e2) {
-          if (signal?.aborted) throw e2;
-          lastParseErr = e2;
-          parsed = null;
+          parsed = parseJsonRobust(await callLLMBlock(blk.text, lockedName, '', Boolean(blk.openPair)));
+          if (!parsed.segments.length && !allowEmptyOk) {
+            throw new Error('segments 为空');
+          }
+          if (parsed.segments.length) llmPlanCacheSet(planCacheKey, parsed);
+        } catch (e1) {
+          if (signal?.aborted) throw e1;
+          lastParseErr = e1;
+          if (e1?.noRetry) {
+            // 401/402/403/404/429 等硬错误不再二次重试，避免继续烧额度
+            hardLlmFailErr = e1;
+            parsed = null;
+          } else {
+            try {
+              parsed = parseJsonRobust(await callLLMBlock(
+                blk.text,
+                lockedName,
+                '\n\n注意：只输出纯 JSON 对象，且 segments 数组绝不能为空（即使没有引号对话，也必须把文本按原意拆为至少 1 条 narration 或 dialogue 输出）！',
+                Boolean(blk.openPair)
+              ));
+              if (parsed.segments.length) llmPlanCacheSet(planCacheKey, parsed);
+            } catch (e2) {
+              if (signal?.aborted) throw e2;
+              lastParseErr = e2;
+              if (e2?.noRetry) hardLlmFailErr = e2;
+              parsed = null;
+            }
+          }
         }
       }
 
@@ -1354,14 +1436,15 @@ ${dialogueLangRule}
           narrVoiceObj,
           localFallbackVoice,
           stylePreset,
-          Boolean(opts.insideQuoteHint),
+          effectiveInsideQuote,
           blk.openPair
         );
         if (localSegs.length) {
           segments.push(...localSegs);
           if (!localFallbackNotified) {
             localFallbackNotified = true;
-            notify('info', '副 LLM 未返回分轨，已自动切换本地原声声演模式');
+            const failReason = lastParseErr?.shortReason || (lastParseErr?.message ? String(lastParseErr.message).slice(0, 48) : '未返回有效分轨');
+            notify('warning', `副 LLM 失败（${failReason}），已降级本地原声朗读`);
           }
           continue;
         }
@@ -1392,7 +1475,7 @@ ${dialogueLangRule}
         let text = String(seg?.text || '').trim();
         if (!text) continue;
         const srcText = String(seg?.src || text).trim();
-        const forceDlg = Boolean(opts.insideQuoteHint)
+        const forceDlg = effectiveInsideQuote
           || isEntirelyQuotedDialogue(srcText, quotePairs)
           || isEntirelyQuotedDialogue(text, quotePairs);
         const isNarr = !forceDlg && (rawType === 'narration' || rawType === 'narrator' || rawType === '旁白');
@@ -3176,7 +3259,7 @@ ${dialogueLangRule}
       }
     }
     setTimeout(() => { mountSettingsPanel(); refreshAllCacheStatsUI(); }, 1500);
-    console.log('[st-range-voice] loaded v2.2.3');
+    console.log('[st-range-voice] loaded v2.2.4');
   }
 
   function waitForReady(tries = 0) {
