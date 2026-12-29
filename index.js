@@ -7,6 +7,7 @@
   const DEFAULT_TTS_URL = 'https://audio.latent.moe';
   const RESERVED_VOICE_NAMES = new Set(['auto', 'random_ja', 'random_zh']);
   const SPEED_PRESETS = [0.85, 1.0, 1.15, 1.3, 1.5];
+  const PLAYER_SCALE_PRESETS = [0.85, 1.0, 1.15];
   const PREFETCH_AHEAD = 6; // 最多超前当前播放位预取 6 句，兼顾流畅与省流量/内存
   const MAX_TTS_SEGMENT_CHARS = 260;
 
@@ -40,6 +41,7 @@
     ttsModel: 'tts-1',
     ttsConcurrency: 3, // Latent Audio 单 Key 官方上限 4，推荐 3
     playbackRate: 1.0, // 播放语速（0.70 ~ 1.60，实时变速保音高）
+    playerLayout: { x: null, y: null, width: null, scale: 1.0, collapsed: false },
     enableInstructions: true, // 自动根据剧情生成英文声演/呼吸/情绪指导（Latent Audio / gpt-4o-mini-tts 原生支持）
     // 可选副 LLM（用于选区中日双语分轨与自动挑声；原文直读模式可留空）
     llmApiUrl: '',
@@ -1473,19 +1475,239 @@ ${dialogueLangRule}
     for (const url of activeSession.blobUrls) {
       try { URL.revokeObjectURL(url); } catch (_) {}
     }
+    try { activeSession.cleanupPlayerListeners?.(); } catch (_) {}
     activeSession.playerEl?.remove();
     activeSession = null;
+  }
+
+  function normalizePlayerLayout(raw) {
+    const src = (raw && typeof raw === 'object') ? raw : {};
+    const scaleNum = Number(src.scale);
+    const scale = Number.isFinite(scaleNum) ? Math.max(0.75, Math.min(1.35, Math.round(scaleNum * 100) / 100)) : 1.0;
+    const widthNum = Number(src.width);
+    const width = (src.width !== null && src.width !== undefined && Number.isFinite(widthNum) && widthNum >= 240)
+      ? Math.round(widthNum)
+      : null;
+    const xNum = Number(src.x);
+    const yNum = Number(src.y);
+    const hasPos = src.x !== null && src.x !== undefined && src.y !== null && src.y !== undefined
+      && Number.isFinite(xNum) && Number.isFinite(yNum);
+    return {
+      x: hasPos ? Math.round(xNum) : null,
+      y: hasPos ? Math.round(yNum) : null,
+      width,
+      scale,
+      collapsed: Boolean(src.collapsed),
+    };
+  }
+
+  function savePlayerLayout(layout) {
+    const c = getSettings();
+    c.playerLayout = normalizePlayerLayout(layout);
+    saveSettings();
+    return c.playerLayout;
+  }
+
+  function clampPlayerPosition(el, layout) {
+    if (!el || !el.isConnected) return;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 390;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    const margin = 8;
+    const maxW = Math.max(248, vw - margin * 2);
+    if (!layout.collapsed && layout.width) {
+      const clampedW = Math.max(248, Math.min(maxW, layout.width));
+      el.style.width = `${clampedW}px`;
+      layout.width = clampedW;
+    } else if (!layout.collapsed) {
+      el.style.width = '';
+    }
+    const rect = el.getBoundingClientRect();
+    if (layout.x !== null && layout.y !== null) {
+      const maxX = Math.max(margin, vw - rect.width - margin);
+      const maxY = Math.max(margin, vh - rect.height - margin);
+      const nx = Math.round(Math.max(margin, Math.min(maxX, layout.x)));
+      const ny = Math.round(Math.max(margin, Math.min(maxY, layout.y)));
+      layout.x = nx;
+      layout.y = ny;
+      el.classList.add('srv-positioned');
+      el.style.left = `${nx}px`;
+      el.style.top = `${ny}px`;
+    } else {
+      el.classList.remove('srv-positioned');
+      el.style.left = '';
+      el.style.top = '';
+    }
+  }
+
+  function applyPlayerLayout(el, layout) {
+    if (!el) return;
+    const norm = normalizePlayerLayout(layout);
+    el.style.setProperty('--srv-scale', String(norm.scale));
+    el.classList.toggle('srv-collapsed', norm.collapsed);
+    const zoomBtn = el.querySelector('button[data-act="zoom"]');
+    if (zoomBtn) zoomBtn.textContent = `${Math.round(norm.scale * 100)}%`;
+    const collapseBtn = el.querySelector('button[data-act="collapse"]');
+    if (collapseBtn) {
+      collapseBtn.textContent = norm.collapsed ? '▴' : '▾';
+      collapseBtn.title = norm.collapsed ? '展开播放栏' : '收起播放栏';
+    }
+    clampPlayerPosition(el, norm);
+    return norm;
+  }
+
+  function attachPlayerDragAndResize(el, session) {
+    const cfg = getSettings();
+    let layout = applyPlayerLayout(el, cfg.playerLayout);
+
+    const topBar = el.querySelector('.srv-player-top');
+    const resizeHandle = el.querySelector('.srv-player-resize');
+    const gripEl = el.querySelector('.srv-drag-grip');
+
+    let dragState = null;
+    let resizeState = null;
+    let lastGripTapAt = 0;
+
+    const resetLayout = () => {
+      layout = savePlayerLayout({ x: null, y: null, width: null, scale: 1.0, collapsed: false });
+      layout = applyPlayerLayout(el, layout);
+      notify('info', '悬浮播放栏已复位默认位置和大小');
+    };
+
+    gripEl?.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      resetLayout();
+    });
+
+    topBar?.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('button')) return;
+      if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
+      const now = Date.now();
+      if (e.target.closest('.srv-drag-grip') && now - lastGripTapAt < 320) {
+        lastGripTapAt = 0;
+        e.preventDefault();
+        resetLayout();
+        return;
+      }
+      if (e.target.closest('.srv-drag-grip')) lastGripTapAt = now;
+
+      const rect = el.getBoundingClientRect();
+      dragState = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        origLeft: rect.left,
+        origTop: rect.top,
+        moved: false,
+      };
+      try { topBar.setPointerCapture(e.pointerId); } catch (_) {}
+      el.classList.add('srv-dragging');
+      e.preventDefault();
+    });
+
+    topBar?.addEventListener('pointermove', (e) => {
+      if (!dragState || e.pointerId !== dragState.pointerId) return;
+      const dx = e.clientX - dragState.startX;
+      const dy = e.clientY - dragState.startY;
+      if (!dragState.moved && Math.hypot(dx, dy) < 4) return;
+      dragState.moved = true;
+      layout.x = dragState.origLeft + dx;
+      layout.y = dragState.origTop + dy;
+      clampPlayerPosition(el, layout);
+    });
+
+    const endDrag = (e) => {
+      if (!dragState || e.pointerId !== dragState.pointerId) return;
+      const wasMoved = dragState.moved;
+      dragState = null;
+      el.classList.remove('srv-dragging');
+      try { topBar.releasePointerCapture(e.pointerId); } catch (_) {}
+      if (wasMoved) {
+        clampPlayerPosition(el, layout);
+        layout = savePlayerLayout(layout);
+      }
+    };
+    topBar?.addEventListener('pointerup', endDrag);
+    topBar?.addEventListener('pointercancel', endDrag);
+
+    resizeHandle?.addEventListener('pointerdown', (e) => {
+      if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
+      const rect = el.getBoundingClientRect();
+      resizeState = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        origWidth: rect.width,
+        origScale: layout.scale,
+        origLeft: rect.left,
+        origTop: rect.top,
+      };
+      if (layout.x === null || layout.y === null) {
+        layout.x = rect.left;
+        layout.y = rect.top;
+        clampPlayerPosition(el, layout);
+      }
+      try { resizeHandle.setPointerCapture(e.pointerId); } catch (_) {}
+      el.classList.add('srv-resizing');
+      e.preventDefault();
+      e.stopPropagation();
+    });
+
+    resizeHandle?.addEventListener('pointermove', (e) => {
+      if (!resizeState || e.pointerId !== resizeState.pointerId) return;
+      const vw = window.innerWidth || document.documentElement.clientWidth || 390;
+      const dx = e.clientX - resizeState.startX;
+      const dy = e.clientY - resizeState.startY;
+      const maxW = Math.min(760, Math.max(248, vw - 16));
+      const nextW = Math.round(Math.max(248, Math.min(maxW, resizeState.origWidth + dx)));
+      const scaleDelta = (dx / 420) * 0.45 + (dy / 160) * 0.55;
+      const nextScale = Math.max(0.75, Math.min(1.35, Math.round((resizeState.origScale + scaleDelta) * 100) / 100));
+      layout.width = nextW;
+      layout.scale = nextScale;
+      applyPlayerLayout(el, layout);
+    });
+
+    const endResize = (e) => {
+      if (!resizeState || e.pointerId !== resizeState.pointerId) return;
+      resizeState = null;
+      el.classList.remove('srv-resizing');
+      try { resizeHandle.releasePointerCapture(e.pointerId); } catch (_) {}
+      clampPlayerPosition(el, layout);
+      layout = savePlayerLayout(layout);
+    };
+    resizeHandle?.addEventListener('pointerup', endResize);
+    resizeHandle?.addEventListener('pointercancel', endResize);
+
+    const onWindowResize = () => {
+      clampPlayerPosition(el, layout);
+    };
+    window.addEventListener('resize', onWindowResize);
+    session.cleanupPlayerListeners = () => {
+      window.removeEventListener('resize', onWindowResize);
+    };
+    session.getPlayerLayout = () => layout;
+    session.setPlayerLayout = (patch) => {
+      layout = savePlayerLayout({ ...layout, ...patch });
+      layout = applyPlayerLayout(el, layout);
+      return layout;
+    };
   }
 
   function createPlayerUI(session) {
     const cfg = getSettings();
     const speedText = formatSpeedLabel(cfg.playbackRate);
+    const initLayout = normalizePlayerLayout(cfg.playerLayout);
     const el = document.createElement('div');
     el.className = 'srv-player';
     el.innerHTML = `
-      <div class="srv-player-top">
+      <div class="srv-player-top" title="按住此处可拖动播放栏位置，双击左侧抓手复位">
+        <span class="srv-drag-grip" title="拖动位置 / 双击复位">⠿</span>
         <div class="srv-player-meta">选段语音 · 准备中...</div>
         <div class="srv-player-status">0/0</div>
+        <div class="srv-player-tools">
+          <button type="button" class="srv-tool-btn" data-act="zoom" title="点击切换播放栏大小 (85% / 100% / 115%)">${Math.round(initLayout.scale * 100)}%</button>
+          <button type="button" class="srv-tool-btn" data-act="collapse" title="收起或展开播放栏">${initLayout.collapsed ? '▴' : '▾'}</button>
+        </div>
       </div>
       <div class="srv-player-text">正在处理选中文本...</div>
       <div class="srv-player-controls">
@@ -1496,6 +1718,7 @@ ${dialogueLangRule}
         <button type="button" class="srv-ctrl-btn srv-speed-btn" data-act="speed" title="点击切换语速">${escapeHtml(speedText)}</button>
         <button type="button" class="srv-ctrl-btn" data-act="close" style="margin-left:auto;">关闭</button>
       </div>
+      <div class="srv-player-resize" title="拖动右下角自由缩放播放栏大小"></div>
     `;
     el.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-act]');
@@ -1503,6 +1726,15 @@ ${dialogueLangRule}
       const act = btn.dataset.act;
       if (act === 'close') {
         destroyActiveSession();
+      } else if (act === 'zoom') {
+        const cur = session.getPlayerLayout ? session.getPlayerLayout().scale : 1.0;
+        const nextScale = PLAYER_SCALE_PRESETS.find((v) => v > cur + 0.02) ?? PLAYER_SCALE_PRESETS[0];
+        const vw = window.innerWidth || document.documentElement.clientWidth || 390;
+        const nextWidth = Math.round(Math.min(vw - 16, Math.max(260, 480 * nextScale)));
+        session.setPlayerLayout?.({ scale: nextScale, width: nextWidth, collapsed: false });
+      } else if (act === 'collapse') {
+        const curCollapsed = session.getPlayerLayout ? session.getPlayerLayout().collapsed : false;
+        session.setPlayerLayout?.({ collapsed: !curCollapsed });
       } else if (act === 'speed') {
         const c = getSettings();
         const cur = clampPlaybackRate(c.playbackRate);
@@ -1562,6 +1794,7 @@ ${dialogueLangRule}
     });
     document.body.appendChild(el);
     session.playerEl = el;
+    attachPlayerDragAndResize(el, session);
     return el;
   }
 
@@ -2943,7 +3176,7 @@ ${dialogueLangRule}
       }
     }
     setTimeout(() => { mountSettingsPanel(); refreshAllCacheStatsUI(); }, 1500);
-    console.log('[st-range-voice] loaded v2.2.2');
+    console.log('[st-range-voice] loaded v2.2.3');
   }
 
   function waitForReady(tries = 0) {
