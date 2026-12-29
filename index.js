@@ -10,7 +10,7 @@
   const PLAYER_SCALE_PRESETS = [0.85, 1.0, 1.15];
   const PREFETCH_AHEAD = 6; // 最多超前当前播放位预取 6 句，兼顾流畅与省流量/内存
   const MAX_TTS_SEGMENT_CHARS = 260;
-  const LLM_PACK_MAX_CHARS = 3200; // 尽量整包 1 次发给副 LLM，减少请求次数消耗
+  const LLM_PACK_MAX_CHARS = 2000; // 2000 字一打包，兼顾省请求次数、防超长截断与首句速度
   const LLM_PLAN_CACHE = new Map();
   const LLM_PLAN_CACHE_MAX = 60;
 
