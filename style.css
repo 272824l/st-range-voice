@@ -1,4 +1,4 @@
-/* st-range-voice v2.0.0: 移动端优先的酒馆选段/选句/选词双语语音扩展 */
+/* st-range-voice v2.2.0: 极简纯 TTS 选段/选句/选词语音扩展 */
 .srv-msg-btn {
   display: inline-flex;
   align-items: center;
@@ -47,6 +47,7 @@
 .srv-drawer {
   width: 100%;
   max-width: 680px;
+  height: 88vh;
   height: 88dvh;
   max-height: 840px;
   background: #17191f;
@@ -296,7 +297,7 @@
 
 /* 底部控制区 */
 .srv-footer {
-  padding: 10px 14px 12px;
+  padding: 10px 14px calc(12px + env(safe-area-inset-bottom, 0px));
   border-top: 1px solid rgba(255, 255, 255, 0.1);
   background: #12141a;
   display: flex;
