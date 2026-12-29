@@ -48,6 +48,9 @@
     // 默认选区与朗读偏好
     defaultTrackMode: 'dialogue_only', // 'dialogue_only' | 'bilingual' | 'raw_direct'
     defaultSelectMode: 'paragraph',    // 'paragraph' | 'sentence' | 'word'
+    dialogueQuoteStyle: 'standard_and_corner', // 'standard_only' | 'standard_and_corner' | 'corner_only' | 'custom'
+    customDialogueQuotes: '',
+    voiceStylePreset: 'auto',          // 'auto' | 'normal' | 'breathy' | 'intense'
     defaultDialogueVoice: 'random_ja', // 'random_ja' | 'auto' | 'random_zh' | 具体音色名
     defaultNarrationVoice: '纳西妲_中配',
     // 随机洗牌轮换状态（按 voice_id 去重避撞，成功后提交）
@@ -94,12 +97,12 @@
     return `${Number(r.toFixed(2))}x`;
   }
 
-  // 轻量确定性字符串指纹（FNV-1a 32-bit + 长度），用于稳定绑定消息内容而非易变楼层下标
-  function computeTextFingerprint(text) {
-    const norm = String(text || '')
+  // 轻量确定性字符串指纹（FNV-1a 32-bit + 长度），maxLen=0 时计算完整字符串指纹
+  function computeTextFingerprint(text, maxLen = 160) {
+    let norm = String(text || '')
       .replace(/<(think|thinking|thought|status|system)[\s\S]*?<\/\1>/gi, '')
-      .replace(/\s+/g, '')
-      .slice(0, 160);
+      .replace(/\s+/g, '');
+    if (maxLen > 0) norm = norm.slice(0, maxLen);
     if (!norm) return '';
     let h = 0x811c9dc5;
     for (let i = 0; i < norm.length; i++) {
@@ -555,14 +558,222 @@
     }
   }
 
+  const TTS_STAGE_TAG_RE = /\[(?:whisper(?:ing)?|sigh(?:ing)?|laugh(?:ing)?|giggle|cry(?:ing)?|sob(?:bing)?|pant(?:ing)?|gasp(?:ing)?|moan(?:ing)?|breath(?:y|less)?|soft|loud|angry|sad|happy|calm|pause|chuckle|snicker|cough|yawn|hum|trembl(?:e|ing)|excited|nervous|shy|teasing|slow|fast|quiet|语气|轻笑|叹气|低语|喘息|哭腔|停顿|气声)[^\]]{0,16}\]/gi;
+
   function sanitizeTtsText(text, isRawDirect = false) {
-    let s = String(text || '');
+    let s = String(text || '').replace(/[¦\u200b\u200c\u200d\ufeff]/g, '');
     if (!isRawDirect) {
       s = s
-        .replace(/\[[^\]]{1,24}\]/g, '')
-        .replace(/^\s*(?:ふふっ?|くすっ?|はぁっ?|んっ?)[…\.。、\s]+/, '');
+        .replace(TTS_STAGE_TAG_RE, '')
+        .replace(/^\s*(?:ふふっ?|くすっ?)[…\.。、\s]+/, '');
     }
     return s.replace(/\s{2,}/g, ' ').trim();
+  }
+
+  function resolveVoiceInstructions(text, segType, preset, lang, llmInst = '') {
+    if (segType === 'narration') {
+      return String(llmInst || '').trim() || 'Calm, warm, gentle storytelling narration with steady natural pacing.';
+    }
+    const isJa = normalizeLang(lang) === 'ja';
+    const roleTag = isJa ? 'Japanese anime girl voice' : 'young female voice';
+    if (preset === 'intense') {
+      return isJa
+        ? 'Extremely breathy, trembling, breathless gasping Japanese anime girl voice with heavy soft panting between phrases, trembling emotional cries and whimpering, high expressive dynamics.'
+        : 'Extremely breathy, trembling, breathless gasping young female voice with heavy panting between phrases, emotional trembling cries and soft whimpering, high intimacy and expressive pitch rises.';
+    }
+    if (preset === 'breathy') {
+      return `Soft, close-mic breathy ${roleTag}, gentle warm whispers, delicate sighs and tender intimate emotional delivery.`;
+    }
+    if (preset === 'normal') {
+      return `Clear, natural, expressive conversational ${roleTag} with smooth lively pacing.`;
+    }
+    const cleanLlm = String(llmInst || '').trim();
+    if (cleanLlm) return cleanLlm;
+    const t = String(text || '');
+    const ellipsisCnt = (t.match(/…{1,}|\.{3,}/g) || []).length;
+    const hasCnBreath = /(哈啊|嗯啊|唔嗯|呜嗯)/.test(t);
+    const hasJaBreath = /(?:^|[\s、。…「『（(！!])(?:はぁっ?|んっ|あっ|んぅっ?)(?:[っぁぅぉ…、。！!]|$)/.test(t);
+    const hasSoftCues = /(轻声|耳边|悄悄|低语|嘘|ささや|ふぅ|〜|~)/.test(t);
+    if (hasCnBreath || (hasJaBreath && (ellipsisCnt >= 1 || /[！!~〜]/.test(t))) || (ellipsisCnt >= 2 && /[！!~〜]/.test(t))) {
+      return isJa
+        ? 'Extremely breathy, trembling, breathless gasping Japanese anime girl voice with heavy soft panting between phrases, trembling emotional cries and whimpering, high expressive dynamics.'
+        : 'Extremely breathy, trembling, breathless gasping young female voice with heavy panting between phrases, emotional trembling cries and soft whimpering, high intimacy and expressive pitch rises.';
+    }
+    if (hasSoftCues || ellipsisCnt >= 2) {
+      return `Soft, close-mic breathy ${roleTag}, gentle intimate tone with subtle sighs and expressive emotional pacing.`;
+    }
+    return `Expressive, vivid, emotionally engaged ${roleTag} with natural dynamic pitch and breath.`;
+  }
+
+  function shapeIntensePacing(text, preset) {
+    let s = String(text || '').trim();
+    if (preset !== 'intense' || !s) return s;
+    s = s.replace(/[！!]+/g, '……').replace(/…{3,}/g, '……');
+    return s;
+  }
+
+  function parseCustomQuotePairs(raw) {
+    const src = String(raw || '').trim();
+    if (!src) return [];
+    const pairs = [];
+    const seen = new Set();
+    const addPair = (o, c) => {
+      if (!o || !c) return;
+      const k = `${o}\u0000${c}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        pairs.push([o, c]);
+      }
+    };
+    const knownPairs = [
+      ['「', '」'], ['『', '』'], ['“', '”'], ['‘', '’'], ['【', '】'], ['《', '》'],
+      ['〈', '〉'], ['〔', '〕'], ['«', '»'], ['<<', '>>'], ['"', '"'], ["'", "'"],
+      ['（', '）'], ['(', ')'], ['[', ']'],
+    ];
+    for (const [o, c] of knownPairs) {
+      if (src.includes(o) && src.includes(c)) addPair(o, c);
+    }
+    const tokens = src.split(/[\s,，、/]+/).filter(Boolean);
+    for (const tok of tokens) {
+      const m = tok.match(/^([^\s\.…]{1,2})(?:\.{2,3}|…+)([^\s\.…]{1,2})$/);
+      if (m) { addPair(m[1], m[2]); continue; }
+      if (tok.length === 2) addPair(tok[0], tok[1]);
+    }
+    return pairs;
+  }
+
+  function getActiveQuotePairs(quoteStyle = 'standard_and_corner', customQuotes = '') {
+    if (quoteStyle === 'standard_only') return [['“', '”'], ['"', '"']];
+    if (quoteStyle === 'corner_only') return [['「', '」'], ['『', '』']];
+    if (quoteStyle === 'custom') {
+      const parsed = parseCustomQuotePairs(customQuotes);
+      if (parsed.length) return parsed;
+    }
+    return [['「', '」'], ['『', '』'], ['“', '”'], ['"', '"']];
+  }
+
+  function scanQuotedSpans(text, pairs, initialOpenPair = null) {
+    const s = String(text || '');
+    const spans = [];
+    if (!s || !Array.isArray(pairs) || !pairs.length) {
+      return { spans: s ? [{ start: 0, end: s.length - 1, isDlg: false, text: s }] : [], endOpenPair: initialOpenPair };
+    }
+    const sortedPairs = [...pairs].sort((a, b) => b[0].length - a[0].length);
+    const matchOpenAt = (pos) => sortedPairs.find(([o]) => s.startsWith(o, pos)) || null;
+    const matchCloseAt = (pos) => sortedPairs.find(([, c]) => s.startsWith(c, pos)) || null;
+
+    let openPair = initialOpenPair;
+    let segStart = 0;
+    let i = 0;
+    while (i < s.length) {
+      if (openPair) {
+        const closeTok = openPair[1];
+        if (s.startsWith(closeTok, i)) {
+          const endIdx = i + closeTok.length - 1;
+          spans.push({ start: segStart, end: endIdx, isDlg: true, text: s.slice(segStart, endIdx + 1) });
+          i = endIdx + 1;
+          segStart = i;
+          openPair = null;
+          continue;
+        }
+        i += 1;
+      } else {
+        const hitOpen = matchOpenAt(i);
+        if (hitOpen) {
+          if (i > segStart) {
+            spans.push({ start: segStart, end: i - 1, isDlg: false, text: s.slice(segStart, i) });
+          }
+          openPair = hitOpen;
+          segStart = i;
+          i += hitOpen[0].length;
+          continue;
+        }
+        const hitClose = matchCloseAt(i);
+        if (hitClose && hitClose[0] !== hitClose[1] && segStart === 0 && spans.length === 0) {
+          const endIdx = i + hitClose[1].length - 1;
+          spans.push({ start: 0, end: endIdx, isDlg: true, text: s.slice(0, endIdx + 1) });
+          i = endIdx + 1;
+          segStart = i;
+          continue;
+        }
+        i += 1;
+      }
+    }
+    if (segStart < s.length) {
+      spans.push({ start: segStart, end: s.length - 1, isDlg: Boolean(openPair), text: s.slice(segStart) });
+    }
+    return { spans, endOpenPair: openPair };
+  }
+
+  function stripOuterQuotes(text, pairs) {
+    let s = String(text || '').trim();
+    for (const [o, c] of pairs) {
+      if (s.startsWith(o)) s = s.slice(o.length).trim();
+      if (s.endsWith(c)) s = s.slice(0, -c.length).trim();
+    }
+    return s;
+  }
+
+  function isEntirelyQuotedDialogue(text, pairs) {
+    const s = String(text || '').trim();
+    if (!s || !pairs.length) return false;
+    for (const [o, c] of pairs) {
+      if (s.startsWith(o) && s.endsWith(c) && s.length > o.length + c.length) {
+        const inner = s.slice(o.length, -c.length);
+        if (!inner.includes(c)) return true;
+      }
+    }
+    for (const [o, c] of pairs) {
+      if (s.startsWith(o) && !s.slice(o.length).includes(c)) return true;
+      if (o !== c && s.endsWith(c) && !s.slice(0, -c.length).includes(o)) return true;
+    }
+    return false;
+  }
+
+  function hasDialogueQuotes(text, pairs, initialOpenPair = null) {
+    if (initialOpenPair) return true;
+    const { spans } = scanQuotedSpans(text, pairs, null);
+    return spans.some((sp) => sp.isDlg && stripOuterQuotes(sp.text, pairs).length > 0);
+  }
+
+  function localSplitByQuotes(text, pairs, trackMode, narrVoiceObj, dlgVoiceObj, preset, insideQuoteHint = false, initialOpenPair = null) {
+    const src = String(text || '').trim();
+    if (!src) return [];
+    if (insideQuoteHint) {
+      const cleaned = stripOuterQuotes(src, pairs);
+      return splitSentences(cleaned).map((piece) => ({
+        type: 'dialogue',
+        voice: dlgVoiceObj.name,
+        voiceId: dlgVoiceObj.voice_id,
+        text: shapeIntensePacing(piece, preset),
+        src: piece,
+        instructions: resolveVoiceInstructions(piece, 'dialogue', preset, dlgVoiceObj.lang, ''),
+      }));
+    }
+    const { spans } = scanQuotedSpans(src, pairs, initialOpenPair);
+    const hasAnyDlg = spans.some((p) => p.isDlg && stripOuterQuotes(p.text, pairs).length > 0);
+    const out = [];
+    for (const p of spans) {
+      const rawPiece = p.text.trim();
+      if (!rawPiece) continue;
+      if (trackMode === 'dialogue_only' && hasAnyDlg && !p.isDlg) continue;
+      const useDlg = p.isDlg || (trackMode === 'dialogue_only' && !hasAnyDlg);
+      const voiceObj = useDlg ? dlgVoiceObj : narrVoiceObj;
+      const segType = useDlg ? 'dialogue' : 'narration';
+      const cleaned = useDlg ? stripOuterQuotes(rawPiece, pairs) : rawPiece;
+      if (!cleaned) continue;
+      for (const piece of splitSentences(cleaned)) {
+        out.push({
+          type: segType,
+          voice: voiceObj.name,
+          voiceId: voiceObj.voice_id,
+          text: useDlg ? shapeIntensePacing(piece, preset) : piece,
+          src: piece,
+          instructions: resolveVoiceInstructions(piece, segType, preset, voiceObj.lang, ''),
+        });
+      }
+    }
+    return out;
   }
 
   function makeFatalError(msg) {
@@ -573,7 +784,7 @@
 
   function buildSegmentCacheKey(endpoint, model, voiceId, cleanText, chatId, mesFp, instructions = '') {
     const scope = `${chatId || 'default_chat'}|${mesFp || 'nofp'}`;
-    const instTag = instructions ? computeTextFingerprint(instructions) : 'plain';
+    const instTag = instructions ? computeTextFingerprint(instructions, 0) : 'plain';
     return `tts|${scope}|${endpoint}|${model}|${voiceId}|${instTag}|${cleanText}`;
   }
 
@@ -816,20 +1027,33 @@
     };
   }
 
-  function chunkTextForLLM(text, maxBlockChars = 1100) {
-    const paras = splitParagraphs(text);
-    const blocks = [];
+  function chunkTextForLLM(text, maxBlockChars = 1100, quotePairs = null) {
+    const rawParas = splitParagraphs(text);
+    const units = [];
+    for (const p of rawParas) {
+      if (p.length <= maxBlockChars) units.push(p);
+      else units.push(...splitLongChunk(p, maxBlockChars));
+    }
+    const rawBlocks = [];
     let cur = '';
-    for (const p of paras) {
-      if (cur && cur.length + p.length + 1 > maxBlockChars) {
-        blocks.push(cur);
-        cur = p;
+    for (const u of units) {
+      if (cur && cur.length + u.length + 1 > maxBlockChars) {
+        rawBlocks.push(cur);
+        cur = u;
       } else {
-        cur = cur ? `${cur}\n${p}` : p;
+        cur = cur ? `${cur}\n${u}` : u;
       }
     }
-    if (cur) blocks.push(cur);
-    return blocks.length ? blocks : [text];
+    if (cur) rawBlocks.push(cur);
+    const list = rawBlocks.length ? rawBlocks : [String(text || '')];
+    let carryOpen = null;
+    return list.map((blk) => {
+      const openPair = carryOpen;
+      if (quotePairs && quotePairs.length) {
+        carryOpen = scanQuotedSpans(blk, quotePairs, openPair).endOpenPair;
+      }
+      return { text: blk, openPair };
+    });
   }
 
   // ===== 副 LLM 轻量 JSON 分轨（支持长文自动分块 + 45s 超时 + 语言自适应 + 延迟提交洗牌） =====
@@ -889,6 +1113,8 @@
       };
     }
 
+    const stylePreset = opts.voiceStylePreset || cfg.voiceStylePreset || 'auto';
+
     if (isRawDirect) {
       let targetObj = fixedVoiceObj;
       let commitFn = planned?.commit || (() => {});
@@ -909,7 +1135,17 @@
         pickModeLabel,
         isRawDirect: true,
         commitVoiceState: commitFn,
-        segments: chunks.map((c) => ({ type: 'raw', voice: targetObj.name, voiceId: targetObj.voice_id, text: c, src: c })),
+        segments: chunks.map((c) => {
+          const shaped = shapeIntensePacing(c, stylePreset);
+          return {
+            type: 'raw',
+            voice: targetObj.name,
+            voiceId: targetObj.voice_id,
+            text: shaped,
+            src: c,
+            instructions: resolveVoiceInstructions(c, 'raw', stylePreset, targetObj.lang, ''),
+          };
+        }),
       };
     }
 
@@ -918,24 +1154,37 @@
     const jaNames = new Set(jaVoices.map((v) => v.name));
     const jaListDesc = jaVoices.map((v) => `- ${v.name}：${v.desc || '日配少女音'}`).join('\n');
 
-    const buildSysPrompt = (lockedVoiceName) => {
+    const quoteStyle = cfg.dialogueQuoteStyle || 'standard_and_corner';
+    const customQuotes = String(cfg.customDialogueQuotes || '').trim();
+    const quotePairs = getActiveQuotePairs(quoteStyle, customQuotes);
+    const quoteRuleMap = {
+      standard_only: '对话格式判定：将中文双引号“...”或英文双引号"..."（含截断的半边引号）包裹的人物发言，以及明显的第一人称口语/呼喊台词均判定为 dialogue；直角引号「...」/『...』若非明显人物发言则按旁白（narration）处理。',
+      standard_and_corner: '对话格式判定：将中文双引号“...”/英文双引号"..."以及日式直角引号「...」/『...』包裹的人物发言（含截断的半边引号），以及明显的第一人称口语/呼喊台词，全部判定为 type="dialogue"，切勿误标为 narration！',
+      corner_only: '对话格式判定：将日式直角引号「...」或『...』包裹的内容（含截断的半边引号）以及明显人物发言判定为 dialogue，其余叙述内容作为 narration。',
+      custom: `对话格式判定：将 ${customQuotes || '“...” 与 「...」/『...』'} 包裹的内容判定为 dialogue，其余叙述内容作为 narration。`,
+    };
+    const quoteRule = (opts.insideQuoteHint
+      ? '【重要】用户选中的片段截取自人物对话引号内部，请将其中所有人物说话内容全部判定为 type="dialogue"（绝不可误标为 narration）。'
+      : '') + (quoteRuleMap[quoteStyle] || quoteRuleMap.standard_and_corner);
+
+    const buildSysPrompt = (lockedVoiceName, carryQuoteHint = false) => {
       let modeRule;
       let dialogueLangRule;
       if (targetLang === 'zh') {
         modeRule = opts.trackMode === 'dialogue_only'
-          ? '仅提取选中文本中的角色对话台词（保持自然中文口语，不要翻译），跳过纯旁白与环境描写。若选中范围全是心理/动作描写没有引号台词，则把核心句子转为角色第一人称中文独白输出。'
+          ? '仅提取选中文本中的角色对话台词（保持自然中文口语，不要翻译），跳过纯旁白与环境描写。若选中范围全是心理/动作描写没有对话台词，则把核心句子转为角色第一人称中文独白输出。'
           : '按原文顺序完整拆分选中文本：旁白/动作/环境描写设为 type="narration"（保留中文原文）；角色对话台词设为 type="dialogue"（保持自然中文口语，不要翻译）。';
-        dialogueLangRule = '3. dialogue 的 text 必须是自然中文口语，保留口癖、省略号……与语气词。严禁输出方括号标签（如 [whisper]）。';
+        dialogueLangRule = '4. dialogue 的 text 必须是自然中文口语，保留口癖、省略号……与语气词。严禁输出方括号标签（如 [whisper]）。';
       } else if (targetLang === 'en') {
         modeRule = opts.trackMode === 'dialogue_only'
-          ? '仅提取选中文本中的角色对话台词并意译为自然口语英文，跳过纯旁白与环境描写。若选中范围无引号台词，则将核心句子转为角色第一人称英文独白输出。'
+          ? '仅提取选中文本中的角色对话台词并意译为自然口语英文，跳过纯旁白与环境描写。若选中范围无对话台词，则将核心句子转为角色第一人称英文独白输出。'
           : '按原文顺序完整拆分选中文本：旁白/动作/环境描写设为 type="narration"（保留中文原文）；角色对话台词设为 type="dialogue"（意译为自然口语英文）。';
-        dialogueLangRule = '3. dialogue 的 text 必须是自然口语英文，严禁输出任何方括号标签（如 [whisper]）。';
+        dialogueLangRule = '4. dialogue 的 text 必须是自然口语英文，严禁输出任何方括号标签（如 [whisper]）。';
       } else {
         modeRule = opts.trackMode === 'dialogue_only'
-          ? '仅提取选中文本中的角色对话台词并意译为地道口语日语，跳过纯旁白与环境描写。若选中范围全是心理/动作描写没有引号台词，则把核心句子转为角色第一人称日语独白输出。'
+          ? '仅提取选中文本中的角色对话台词并意译为地道口语日语，跳过纯旁白与环境描写。若选中范围全是心理/动作描写没有对话台词，则把核心句子转为角色第一人称日语独白输出。'
           : '按原文顺序完整拆分选中文本：旁白/动作/环境描写设为 type="narration"（保留中文原文，不要翻译）；角色对话台词设为 type="dialogue"（意译为自然口语化的地道日语）。';
-        dialogueLangRule = '3. dialogue 的 text 必须是自然口语日语，保留口癖、省略号……与自然语气词。严禁输出任何方括号标签（如 [whisper]），且不要把孤立的“ふふっ……”放在整句最开头。';
+        dialogueLangRule = '4. dialogue 的 text 必须是自然口语日语，保留口癖、省略号……与自然语气词。严禁输出任何方括号标签（如 [whisper]），且不要把孤立的“ふふっ……”放在整句最开头。';
       }
 
       const lastVoiceHint = cfg.lastDialogueVoice && jaNames.has(cfg.lastDialogueVoice) && jaVoices.length > 1
@@ -945,18 +1194,28 @@
         ? `所有 dialogue 的 voice 必须固定为 "${lockedVoiceName}"。`
         : `从以下日配声源池中，根据本段主基调挑选最贴合的 1 个贯穿整段（严禁同段中途换人）${lastVoiceHint}：\n${jaListDesc}`;
 
+      const intenseScriptRule = stylePreset === 'intense'
+        ? (targetLang === 'ja'
+          ? '\n7. 【高张力台本节奏】将长句拆改为 4~8 字短碎口语，句首保留自然换气铺垫，句间高频用“……”留出呼吸空白，句尾多用软拖长元音，尽量少用硬感叹号“！”以免声线紧绷发硬。'
+          : '\n7. 【高张力台本节奏】去掉冗长书面定语，将长句拆改为 4~8 字短碎口语，句首保留自然换气铺垫，句间高频用“……”留出呼吸空白，尽量少用硬感叹号“！”以免声线紧绷发硬。')
+        : (stylePreset === 'auto'
+          ? '\n7. 【动态台本节奏】日常剧情保持自然流畅；若遇到强烈情绪起伏或急促换气台词，自动改用 4~8 字短碎口语并以“……”留出呼吸停顿、减少硬感叹号。'
+          : '');
+      const carryNote = carryQuoteHint ? '【承接上文】本段开头延续上一块的未闭合人物对话，直到遇到闭合引号为止都属于 type="dialogue"。' : '';
+
       return `你是多语有声剧分轨器。严格只输出合法 JSON，不要输出任何解释或 markdown 标记。
 规则：
 1. ${modeRule}
-2. ${voiceRule}
+2. ${carryNote}${quoteRule}
+3. ${voiceRule}
 ${dialogueLangRule}
-4. 为每条 segment 附加一个简短英文声演指导字段 instructions（10~25个英文词），准确刻画该句的情绪、语速、气声、颤抖、呼吸/喘息、轻笑或哭腔等表演细节（旁白用沉稳柔和的叙事指导，对白按剧情张力如实放大表现力）。
-5. 每条 segment 的 text 请尽量保持单句精炼（不超过 120 字），输出严格遵守 JSON 结构：
-{"voice":"选中的对白音色名","segments":[{"type":"narration或dialogue","text":"实际发给TTS的文本","src":"对应中文原句","instructions":"short English voice acting & breathing cue"}]}`;
+5. 为每条 segment 附加一个具体声学动作英文指导字段 instructions（15~32个英文词），严禁只写笼统词（如 happy/excited），必须写出具体的发声质感、呼吸频率、停顿、气声、颤音、哽咽、轻笑或喘息细节（例如高情绪片段写 "extremely breathy, trembling, breathless gasping voice with heavy soft panting between phrases, emotional trembling cries and soft whimpering, expressive pitch rises"；旁白写温和沉稳的叙事指导）。
+6. 每条 segment 的 text 请尽量保持单句精炼（不超过 120 字），完整保留原文中的呼吸叹词与省略号停顿节奏，输出严格遵守 JSON 结构：
+{"voice":"选中的对白音色名","segments":[{"type":"narration或dialogue","text":"实际发给TTS的文本","src":"对应中文原句","instructions":"short English voice acting & breathing cue"}]}${intenseScriptRule}`;
     };
 
     const chatUrl = llmUrl.endsWith('/chat/completions') ? llmUrl : `${llmUrl}/chat/completions`;
-    const callLLMBlock = async (blockText, lockedVoiceName, extraHint = '') => {
+    const callLLMBlock = async (blockText, lockedVoiceName, extraHint = '', carryQuoteHint = false) => {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 45000);
       const onOuterAbort = () => controller.abort();
@@ -968,7 +1227,7 @@ ${dialogueLangRule}
           body: JSON.stringify({
             model: llmModel,
             messages: [
-              { role: 'system', content: buildSysPrompt(lockedVoiceName) },
+              { role: 'system', content: buildSysPrompt(lockedVoiceName, carryQuoteHint) },
               { role: 'user', content: `请处理以下选中片段：\n\n${blockText}${extraHint}` },
             ],
             temperature: 0.6,
@@ -1003,29 +1262,111 @@ ${dialogueLangRule}
         .replace(/```json/gi, '')
         .replace(/```/g, '')
         .trim();
-      const firstBrace = s.indexOf('{');
-      const lastBrace = s.lastIndexOf('}');
-      if (firstBrace !== -1 && lastBrace > firstBrace) s = s.slice(firstBrace, lastBrace + 1);
-      const obj = JSON.parse(s);
-      if (!obj || !Array.isArray(obj.segments) || obj.segments.length === 0) throw new Error('segments 为空');
+      let obj = null;
+      try {
+        obj = JSON.parse(s);
+      } catch (_) {
+        const firstArr = s.indexOf('[');
+        const lastArr = s.lastIndexOf(']');
+        const firstObj = s.indexOf('{');
+        const lastObj = s.lastIndexOf('}');
+        if (firstArr !== -1 && lastArr > firstArr && (firstObj === -1 || firstArr < firstObj)) {
+          obj = JSON.parse(s.slice(firstArr, lastArr + 1));
+        } else if (firstObj !== -1 && lastObj > firstObj) {
+          obj = JSON.parse(s.slice(firstObj, lastObj + 1));
+        } else {
+          throw new Error('副 LLM 未返回有效 JSON');
+        }
+      }
+      if (Array.isArray(obj)) {
+        obj = { voice: '', segments: obj };
+      } else if (obj && typeof obj === 'object') {
+        const segList = obj.segments || obj.items || obj.lines || obj.list || obj.data?.segments;
+        if (Array.isArray(segList)) {
+          obj = { voice: obj.voice || obj.speaker || '', segments: segList };
+        } else if (typeof obj.text === 'string' && obj.text.trim()) {
+          obj = { voice: obj.voice || obj.speaker || '', segments: [obj] };
+        }
+      }
+      if (!obj || !Array.isArray(obj.segments)) throw new Error('副 LLM 返回格式缺少 segments');
+      obj.segments = obj.segments.filter((item) => item && typeof item === 'object' && String(item.text || '').trim());
       return obj;
     };
 
-    const blocks = chunkTextForLLM(selectedText, 1100);
+    const blocks = chunkTextForLLM(selectedText, 1100, quotePairs);
     let lockedName = fixedVoiceObj ? fixedVoiceObj.name : '';
     let finalVoiceObj = fixedVoiceObj;
     let commitFn = planned?.commit || (() => {});
+    let usedOfficialDialogueVoice = false;
+    let localFallbackVoice = null;
+    let localFallbackNotified = false;
     const segments = [];
 
     for (let bi = 0; bi < blocks.length; bi++) {
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      let parsed;
+      const blk = blocks[bi];
+      const blockHasDlg = Boolean(opts.insideQuoteHint) || hasDialogueQuotes(blk.text, quotePairs, blk.openPair);
+      const allowEmptyOk = opts.trackMode === 'dialogue_only' && blocks.length > 1 && !blockHasDlg;
+      let parsed = null;
+      let lastParseErr = null;
       try {
-        parsed = parseJsonRobust(await callLLMBlock(blocks[bi], lockedName));
+        parsed = parseJsonRobust(await callLLMBlock(blk.text, lockedName, '', Boolean(blk.openPair)));
+        if (!parsed.segments.length && !allowEmptyOk) {
+          throw new Error('segments 为空');
+        }
       } catch (e1) {
         if (signal?.aborted) throw e1;
-        parsed = parseJsonRobust(await callLLMBlock(blocks[bi], lockedName, '\n\n注意：只输出纯 JSON 对象，不要附加任何说明文字！'));
+        lastParseErr = e1;
+        try {
+          parsed = parseJsonRobust(await callLLMBlock(
+            blk.text,
+            lockedName,
+            '\n\n注意：只输出纯 JSON 对象，且 segments 数组绝不能为空（即使没有引号对话，也必须把文本按原意拆为至少 1 条 narration 或 dialogue 输出）！',
+            Boolean(blk.openPair)
+          ));
+        } catch (e2) {
+          if (signal?.aborted) throw e2;
+          lastParseErr = e2;
+          parsed = null;
+        }
       }
+
+      if (!parsed || !parsed.segments.length) {
+        if (allowEmptyOk && parsed && Array.isArray(parsed.segments)) continue;
+        const blockHasKana = /[\u3040-\u30ff]/.test(blk.text);
+        if (!localFallbackVoice) {
+          const baseVoice = finalVoiceObj || narrVoiceObj;
+          if (!blockHasKana && baseVoice?.lang === 'ja' && zhVoices.length) {
+            localFallbackVoice = zhVoices.find((v) => v.name.split('_')[0] === baseVoice.name.split('_')[0]) || zhVoices[0];
+          } else if (finalVoiceObj) {
+            localFallbackVoice = finalVoiceObj;
+          } else {
+            const fbPool = blockHasKana ? (jaVoices.length ? jaVoices : voices) : (zhVoices.length ? zhVoices : voices);
+            localFallbackVoice = fbPool[0] || narrVoiceObj;
+          }
+        }
+        const localSegs = localSplitByQuotes(
+          blk.text,
+          quotePairs,
+          opts.trackMode,
+          narrVoiceObj,
+          localFallbackVoice,
+          stylePreset,
+          Boolean(opts.insideQuoteHint),
+          blk.openPair
+        );
+        if (localSegs.length) {
+          segments.push(...localSegs);
+          if (!localFallbackNotified) {
+            localFallbackNotified = true;
+            notify('info', '副 LLM 未返回分轨，已自动切换本地原声声演模式');
+          }
+          continue;
+        }
+        if (lastParseErr && !segments.length && bi === blocks.length - 1) throw lastParseErr;
+        continue;
+      }
+
       if (!finalVoiceObj) {
         const pickedByLLM = jaVoices.find((v) => v.name === parsed.voice);
         if (pickedByLLM) {
@@ -1045,21 +1386,27 @@ ${dialogueLangRule}
       }
 
       for (const seg of parsed.segments) {
-        const isNarr = seg?.type === 'narration';
-        if (opts.trackMode === 'dialogue_only' && isNarr) continue;
+        const rawType = String(seg?.type || '').trim().toLowerCase();
         let text = String(seg?.text || '').trim();
         if (!text) continue;
+        const srcText = String(seg?.src || text).trim();
+        const forceDlg = Boolean(opts.insideQuoteHint)
+          || isEntirelyQuotedDialogue(srcText, quotePairs)
+          || isEntirelyQuotedDialogue(text, quotePairs);
+        const isNarr = !forceDlg && (rawType === 'narration' || rawType === 'narrator' || rawType === '旁白');
+        if (opts.trackMode === 'dialogue_only' && isNarr) continue;
         if (!isNarr) text = sanitizeTtsText(text, false);
         if (!text) continue;
-        const srcText = String(seg?.src || text).trim();
-        const segInstructions = String(seg?.instructions || '').trim().slice(0, 260);
         const voiceObj = isNarr ? narrVoiceObj : finalVoiceObj;
+        const segType = isNarr ? 'narration' : 'dialogue';
+        if (!isNarr) usedOfficialDialogueVoice = true;
+        const segInstructions = resolveVoiceInstructions(srcText || text, segType, stylePreset, voiceObj.lang, seg?.instructions || '').slice(0, 260);
         for (const subText of splitLongChunk(text)) {
           segments.push({
-            type: isNarr ? 'narration' : 'dialogue',
+            type: segType,
             voice: voiceObj.name,
             voiceId: voiceObj.voice_id,
-            text: subText,
+            text: isNarr ? subText : shapeIntensePacing(subText, stylePreset),
             src: srcText,
             instructions: segInstructions,
           });
@@ -1067,13 +1414,15 @@ ${dialogueLangRule}
       }
     }
 
-    if (!segments.length) throw new Error('选中范围内未提取到可朗读的台词');
+    const displayVoiceObj = usedOfficialDialogueVoice ? finalVoiceObj : (localFallbackVoice || finalVoiceObj || narrVoiceObj);
+    const safeCommitFn = usedOfficialDialogueVoice ? commitFn : (() => {});
+    if (!segments.length) throw new Error('选中范围内未提取到可朗读的台词（可换“中文旁白+日语对白”或“原文直读”重试）');
     return {
-      chosenVoice: finalVoiceObj.name,
-      chosenVoiceObj: finalVoiceObj,
+      chosenVoice: displayVoiceObj.name,
+      chosenVoiceObj: displayVoiceObj,
       pickModeLabel,
       isRawDirect: false,
-      commitVoiceState: commitFn,
+      commitVoiceState: safeCommitFn,
       segments,
     };
   }
@@ -1671,6 +2020,19 @@ ${dialogueLangRule}
             </div>
             <select class="srv-model-picker" style="display:none;margin-top:4px;"></select>
           </div>
+          <div class="srv-field">
+            <label>对话引号识别格式（控制哪些符号包裹的句子按对白拆轨）</label>
+            <select data-k="dialogueQuoteStyle">
+              <option value="standard_and_corner">双引号 + 直角引号（“...” / "..." / 「...」 / 『...』）</option>
+              <option value="standard_only">仅常规双引号（“...” / "..."，避免把「系统提示」误读为对白）</option>
+              <option value="corner_only">仅日式直角引号（「...」 / 『...』）</option>
+              <option value="custom">自定义对话包裹符号（下方填写）</option>
+            </select>
+          </div>
+          <div class="srv-field srv-custom-quote-wrap" style="display:none;">
+            <label>自定义对话包裹符号</label>
+            <input type="text" data-k="customDialogueQuotes" placeholder="例如：「...」 『...』 【...】">
+          </div>
         </div>
 
         <div class="srv-card">
@@ -1724,9 +2086,19 @@ ${dialogueLangRule}
     setVal('llmApiUrl', cfg.llmApiUrl || '');
     setVal('llmApiKey', cfg.llmApiKey || '');
     setVal('llmModel', cfg.llmModel || '');
+    setVal('dialogueQuoteStyle', cfg.dialogueQuoteStyle || 'standard_and_corner');
+    setVal('customDialogueQuotes', cfg.customDialogueQuotes || '');
     setVal('autoCleanDeleted', cfg.autoCleanDeleted !== false);
     setVal('autoCleanHidden', cfg.autoCleanHidden !== false);
     setVal('maxCacheMB', String(cfg.maxCacheMB || 30));
+
+    const quoteSel = container.querySelector('[data-k="dialogueQuoteStyle"]');
+    const customQuoteWrap = container.querySelector('.srv-custom-quote-wrap');
+    const syncQuoteVisibility = () => {
+      if (customQuoteWrap) customQuoteWrap.style.display = quoteSel?.value === 'custom' ? '' : 'none';
+    };
+    syncQuoteVisibility();
+    quoteSel?.addEventListener('change', syncQuoteVisibility);
 
     const speedInput = container.querySelector('[data-k="playbackRate"]');
     const speedValEl = container.querySelector('.srv-speed-val');
@@ -1792,6 +2164,8 @@ ${dialogueLangRule}
       c.llmApiUrl = getVal('llmApiUrl') || '';
       c.llmApiKey = getVal('llmApiKey') || '';
       c.llmModel = getVal('llmModel') || '';
+      c.dialogueQuoteStyle = getVal('dialogueQuoteStyle') || 'standard_and_corner';
+      c.customDialogueQuotes = getVal('customDialogueQuotes') || '';
       c.autoCleanDeleted = Boolean(getVal('autoCleanDeleted'));
       c.autoCleanHidden = Boolean(getVal('autoCleanHidden'));
       c.maxCacheMB = Math.max(5, Math.min(500, parseFloat(getVal('maxCacheMB')) || 30));
@@ -1956,6 +2330,7 @@ ${dialogueLangRule}
       view: 'select',
       selectMode: cfg.defaultSelectMode || 'paragraph',
       trackMode: cfg.defaultTrackMode || 'dialogue_only',
+      voiceStylePreset: cfg.voiceStylePreset || 'auto',
       dialogueVoice: cfg.defaultDialogueVoice || 'random_ja',
       narrationVoice: cfg.defaultNarrationVoice || '纳西妲_中配',
       items: [],
@@ -2020,6 +2395,12 @@ ${dialogueLangRule}
                 <option value="bilingual">中文旁白 + 日语对白</option>
                 <option value="raw_direct">跳过翻译 · 原文直读</option>
               </select>
+              <select class="srv-select" data-opt="voiceStylePreset" title="声演情绪强度">
+                <option value="auto">声演：自动感应</option>
+                <option value="intense">声演：高能喘息/颤音</option>
+                <option value="breathy">声演：贴耳气声/轻柔</option>
+                <option value="normal">声演：自然日常</option>
+              </select>
               <select class="srv-select" data-opt="dialogueVoice" title="对白/直读音色"></select>
               <select class="srv-select" data-opt="narrationVoice" title="中文旁白音色"></select>
             </div>
@@ -2042,10 +2423,12 @@ ${dialogueLangRule}
     const countText = overlay.querySelector('.srv-count-text');
     const goBtn = overlay.querySelector('.srv-primary-btn');
     const trackSel = overlay.querySelector('select[data-opt="trackMode"]');
+    const styleSel = overlay.querySelector('select[data-opt="voiceStylePreset"]');
     const dlgSel = overlay.querySelector('select[data-opt="dialogueVoice"]');
     const narrSel = overlay.querySelector('select[data-opt="narrationVoice"]');
 
     trackSel.value = state.trackMode;
+    if (styleSel) styleSel.value = state.voiceStylePreset;
 
     function populateVoiceSelects() {
       const voices = getAllVoices();
@@ -2404,6 +2787,11 @@ ${dialogueLangRule}
       saveSettings();
       populateVoiceSelects();
     });
+    styleSel?.addEventListener('change', () => {
+      state.voiceStylePreset = styleSel.value;
+      cfg.voiceStylePreset = state.voiceStylePreset;
+      saveSettings();
+    });
     dlgSel.addEventListener('change', () => {
       state.dialogueVoice = dlgSel.value;
       cfg.defaultDialogueVoice = state.dialogueVoice;
@@ -2415,14 +2803,30 @@ ${dialogueLangRule}
       saveSettings();
     });
 
+    function detectInsideQuotesSelection() {
+      if (state.selectMode !== 'word') return false;
+      const ranges = getEffectiveWordRanges();
+      if (!ranges.length) return false;
+      const full = state.wordData.joined || '';
+      const latestCfg = getSettings();
+      const pairs = getActiveQuotePairs(latestCfg.dialogueQuoteStyle || 'standard_and_corner', latestCfg.customDialogueQuotes || '');
+      const { spans } = scanQuotedSpans(full, pairs, null);
+      const dlgSpans = spans.filter((sp) => sp.isDlg);
+      if (!dlgSpans.length) return false;
+      return ranges.every((r) => dlgSpans.some((sp) => sp.start <= r.start && r.end <= sp.end));
+    }
+
     goBtn.addEventListener('click', async () => {
       const selected = getSelectedText();
       if (!selected) return;
+      const insideQuoteHint = detectInsideQuotesSelection();
       closeDrawer();
       await startRangeVoiceSession(selected, {
         trackMode: state.trackMode,
+        voiceStylePreset: state.voiceStylePreset,
         dialogueVoice: state.dialogueVoice,
         narrationVoice: state.narrationVoice,
+        insideQuoteHint,
         chatId: capturedChatId,
         mesFp: capturedMesFp,
       });
@@ -2539,7 +2943,7 @@ ${dialogueLangRule}
       }
     }
     setTimeout(() => { mountSettingsPanel(); refreshAllCacheStatsUI(); }, 1500);
-    console.log('[st-range-voice] loaded v2.2.1');
+    console.log('[st-range-voice] loaded v2.2.2');
   }
 
   function waitForReady(tries = 0) {
