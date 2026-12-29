@@ -1,0 +1,520 @@
+/* st-range-voice v2.0.0: 移动端优先的酒馆选段/选句/选词双语语音扩展 */
+.srv-msg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 2px 6px;
+  margin-left: 2px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: 0.78;
+  cursor: pointer;
+  border-radius: 6px;
+  font-size: 0.92em;
+  touch-action: manipulation;
+  transition: opacity 0.15s ease, background 0.15s ease;
+}
+.srv-msg-btn:hover,
+.srv-msg-btn:active {
+  opacity: 1;
+  background: rgba(128, 128, 128, 0.22);
+}
+
+/* 独立选区抽屉遮罩 */
+.srv-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 99990;
+  background: rgba(0, 0, 0, 0.64);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 0;
+  box-sizing: border-box;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+@media (min-width: 720px) {
+  .srv-overlay {
+    align-items: center;
+    padding: 20px;
+  }
+}
+
+.srv-drawer {
+  width: 100%;
+  max-width: 680px;
+  height: 88dvh;
+  max-height: 840px;
+  background: #17191f;
+  color: #e8ebf2;
+  border-radius: 16px 16px 0 0;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+}
+@media (min-width: 720px) {
+  .srv-drawer {
+    border-radius: 14px;
+    height: 84vh;
+  }
+}
+
+.srv-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 11px 14px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  gap: 8px;
+  flex-shrink: 0;
+}
+.srv-title {
+  font-size: 15px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.srv-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.srv-icon-btn {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e8ebf2;
+  font-size: 12.5px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  touch-action: manipulation;
+}
+.srv-icon-btn.active {
+  background: #2563eb;
+  border-color: #3b82f6;
+  color: #fff;
+}
+.srv-close-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e8ebf2;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.srv-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.srv-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.025);
+  align-items: center;
+  flex-shrink: 0;
+}
+.srv-seg-group {
+  display: inline-flex;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+.srv-seg-btn {
+  border: none;
+  background: transparent;
+  color: #a9b2c3;
+  padding: 5px 10px;
+  font-size: 12.5px;
+  border-radius: 6px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.srv-seg-btn.active {
+  background: #3b82f6;
+  color: #fff;
+  font-weight: 600;
+}
+.srv-mini-btn {
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #dce2ee;
+  padding: 5px 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.srv-mini-btn:active {
+  background: rgba(255, 255, 255, 0.16);
+}
+.srv-mini-btn.primary {
+  background: #2563eb;
+  border-color: #3b82f6;
+  color: #fff;
+}
+.srv-mini-btn.danger {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+}
+
+.srv-hint-bar {
+  padding: 6px 14px;
+  font-size: 12px;
+  color: #9aa4b8;
+  background: rgba(59, 130, 246, 0.08);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.srv-body {
+  flex: 1;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 10px 12px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* 段/句卡片 */
+.srv-chunk {
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.035);
+  font-size: 14px;
+  line-height: 1.65;
+  color: #d6dce8;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+  word-break: break-word;
+}
+.srv-chunk.in-range {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: rgba(96, 165, 250, 0.65);
+  color: #ffffff;
+}
+.srv-chunk.is-edge {
+  border-color: #60a5fa;
+  box-shadow: 0 0 0 1px rgba(96, 165, 250, 0.5) inset;
+}
+.srv-chunk-idx {
+  display: inline-block;
+  font-size: 11px;
+  min-width: 22px;
+  padding: 1px 5px;
+  margin-right: 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #9fb0cc;
+  text-align: center;
+}
+.srv-chunk.in-range .srv-chunk-idx {
+  background: #3b82f6;
+  color: #fff;
+}
+
+/* 精准选词流式块 */
+.srv-word-flow {
+  line-height: 2.05;
+  font-size: 14.5px;
+  color: #d6dce8;
+  padding: 4px 2px;
+}
+.srv-tok {
+  display: inline;
+  padding: 2px 1px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.srv-tok.in-range {
+  background: rgba(59, 130, 246, 0.36);
+  color: #fff;
+}
+.srv-tok.is-start {
+  background: #2563eb;
+  color: #fff;
+  border-radius: 4px 0 0 4px;
+}
+.srv-tok.is-end {
+  background: #2563eb;
+  color: #fff;
+  border-radius: 0 4px 4px 0;
+}
+.srv-tok-br {
+  display: block;
+  height: 8px;
+}
+
+/* 精准微调条 */
+.srv-nudge-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(0, 0, 0, 0.22);
+  align-items: center;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.srv-nudge-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* 底部控制区 */
+.srv-footer {
+  padding: 10px 14px 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  background: #12141a;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.srv-options-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.srv-select {
+  background: #1f232e;
+  color: #e8ebf2;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 7px;
+  padding: 6px 8px;
+  font-size: 12.5px;
+  flex: 1;
+  min-width: 120px;
+}
+.srv-action-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.srv-primary-btn {
+  flex: 1;
+  padding: 10px 14px;
+  border: none;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #2563eb, #3b82f6);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.srv-primary-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* 内嵌设置视图 */
+.srv-config-scroll {
+  flex: 1;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 12px 14px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.srv-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: rgba(255, 255, 255, 0.03);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.srv-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #93c5fd;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.srv-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+}
+.srv-field label {
+  opacity: 0.88;
+  font-weight: 500;
+}
+.srv-field input,
+.srv-field textarea,
+.srv-field select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(0, 0, 0, 0.34);
+  color: #edf1f8;
+  font-size: 12.5px;
+}
+.srv-check-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.srv-row-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.srv-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+/* 音色与缓存列表 */
+.srv-sub-list {
+  max-height: 210px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.srv-list-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.045);
+  font-size: 12px;
+}
+.srv-list-item-info {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 悬浮迷你播放器 */
+.srv-player {
+  position: fixed;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  width: calc(100vw - 20px);
+  max-width: 540px;
+  z-index: 99995;
+  background: rgba(20, 23, 31, 0.96);
+  color: #edf1f8;
+  border: 1px solid rgba(96, 165, 250, 0.35);
+  border-radius: 14px;
+  padding: 10px 12px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(8px);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+.srv-player-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.srv-player-meta {
+  font-size: 12px;
+  color: #93c5fd;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.srv-player-status {
+  font-size: 11.5px;
+  color: #9aa4b8;
+  flex-shrink: 0;
+}
+.srv-player-text {
+  font-size: 13px;
+  line-height: 1.45;
+  color: #f3f6fc;
+  max-height: 62px;
+  overflow-y: auto;
+  margin-bottom: 6px;
+  word-break: break-word;
+}
+.srv-player-sub {
+  font-size: 11.5px;
+  color: #9ca7bc;
+  margin-top: 2px;
+}
+.srv-player-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.srv-ctrl-btn {
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  font-size: 12.5px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.srv-ctrl-btn.primary {
+  background: #2563eb;
+  border-color: #3b82f6;
+  font-weight: 600;
+}
+
+/* 酒馆扩展侧边栏快捷入口 */
+.srv-ext-box {
+  padding: 6px 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+}
