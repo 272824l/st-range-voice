@@ -1139,6 +1139,7 @@ ${dialogueLangRule}
         <div class="srv-player-status">0/0</div>
       </div>
       <div class="srv-player-text">正在处理选中文本...</div>
+      <div class="srv-player-cue" style="display:none;"></div>
       <div class="srv-player-controls">
         <button type="button" class="srv-ctrl-btn" data-act="prev">上一句</button>
         <button type="button" class="srv-ctrl-btn primary" data-act="toggle">暂停</button>
@@ -1216,7 +1217,7 @@ ${dialogueLangRule}
     return el;
   }
 
-  function updatePlayerUI(session, meta, status, mainText, subText = '') {
+  function updatePlayerUI(session, meta, status, mainText, subText = '', cueText = undefined) {
     if (!session.playerEl) return;
     if (meta !== null) session.playerEl.querySelector('.srv-player-meta').textContent = meta;
     if (status !== null) session.playerEl.querySelector('.srv-player-status').textContent = status;
@@ -1228,6 +1229,21 @@ ${dialogueLangRule}
         sub.className = 'srv-player-sub';
         sub.textContent = subText;
         box.appendChild(sub);
+      }
+    }
+    if (cueText !== undefined) {
+      const cueEl = session.playerEl.querySelector('.srv-player-cue');
+      if (cueEl) {
+        const cleanCue = String(cueText || '').trim();
+        if (cleanCue && getSettings().enableInstructions !== false) {
+          cueEl.textContent = `腔调：${cleanCue}`;
+          cueEl.title = cleanCue;
+          cueEl.style.display = 'block';
+        } else {
+          cueEl.textContent = '';
+          cueEl.title = '';
+          cueEl.style.display = 'none';
+        }
       }
     }
     const toggleBtn = session.playerEl.querySelector('button[data-act="toggle"]');
@@ -1278,7 +1294,8 @@ ${dialogueLangRule}
       `${seg.voice} (${seg.type === 'narration' ? '旁白' : (seg.type === 'raw' ? '直读' : '对白')})`,
       `第 ${idx + 1}/${session.segments.length} 句 · 已就绪 ${readyCount}`,
       seg.src || seg.text,
-      seg.type === 'dialogue' ? seg.text : ''
+      seg.type === 'dialogue' ? seg.text : '',
+      seg.instructions || ''
     );
 
     while (!session.audioUrls[idx] && !session.failedFlags[idx] && !session.aborted && session.playSeq === mySeq) {
@@ -1467,7 +1484,8 @@ ${dialogueLangRule}
         `${chosenVoice}${modeTag} · ${concurrency}路并发`,
         `合成中 0/${segments.length}`,
         segments[0].src || segments[0].text,
-        segments[0].type === 'dialogue' ? segments[0].text : ''
+        segments[0].type === 'dialogue' ? segments[0].text : '',
+        segments[0].instructions || ''
       );
 
       let startedPlayback = false;
