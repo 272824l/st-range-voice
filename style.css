@@ -251,6 +251,78 @@
   background: #3b82f6;
   color: #fff;
 }
+.srv-chunk-dialogue {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.srv-dlg-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-top: 2px;
+  border-radius: 5px;
+  border: 1.5px solid rgba(148, 163, 184, 0.55);
+  background: rgba(0, 0, 0, 0.25);
+  flex-shrink: 0;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.srv-chunk-dialogue.in-range .srv-dlg-check {
+  background: #3b82f6;
+  border-color: #60a5fa;
+}
+.srv-chunk-dialogue.in-range .srv-dlg-check::after {
+  content: "";
+  width: 5px;
+  height: 9px;
+  border-right: 2px solid #fff;
+  border-bottom: 2px solid #fff;
+  transform: rotate(42deg) translate(-1px, -1px);
+}
+.srv-chunk-dialogue .srv-chunk-idx {
+  margin-right: 0;
+  flex-shrink: 0;
+}
+.srv-chunk-para {
+  display: inline-block;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(148, 163, 184, 0.14);
+  color: #94a3b8;
+  flex-shrink: 0;
+}
+.srv-chunk-dialogue.in-range .srv-chunk-para {
+  background: rgba(96, 165, 250, 0.26);
+  color: #dbeafe;
+}
+.srv-dlg-text {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.srv-empty-tip {
+  padding: 22px 16px;
+  border-radius: 10px;
+  border: 1px dashed rgba(148, 163, 184, 0.28);
+  background: rgba(255, 255, 255, 0.025);
+  color: #9aa4b8;
+  font-size: 13px;
+  line-height: 1.65;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+.srv-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
 
 /* 精准选词流式块 */
 .srv-word-flow {

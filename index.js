@@ -69,7 +69,7 @@
     llmModel: '',
     // 默认选区与朗读偏好
     defaultTrackMode: 'dialogue_only', // 'dialogue_only' | 'bilingual' | 'raw_direct'
-    defaultSelectMode: 'paragraph',    // 'paragraph' | 'sentence' | 'word'
+    defaultSelectMode: 'paragraph',    // 'paragraph' | 'sentence' | 'dialogue' | 'word'
     dialogueQuoteStyle: 'standard_and_corner', // 'standard_only' | 'standard_and_corner' | 'corner_only' | 'custom'
     customDialogueQuotes: '',
     voiceStylePreset: 'auto',          // 'auto' | 'normal' | 'breathy' | 'intense'
@@ -965,6 +965,30 @@
       if (buf.trim()) parts.push(buf.trim());
       for (const p of (parts.length ? parts : [para])) {
         out.push(...splitLongChunk(p));
+      }
+    }
+    return out;
+  }
+
+  function extractDialogueItems(text, quotePairs) {
+    const pairs = Array.isArray(quotePairs) && quotePairs.length
+      ? quotePairs
+      : getActiveQuotePairs('standard_and_corner', '');
+    const out = [];
+    const paras = splitParagraphs(text);
+    let carryOpen = null;
+    for (let pIdx = 0; pIdx < paras.length; pIdx++) {
+      const { spans, endOpenPair } = scanQuotedSpans(paras[pIdx], pairs, carryOpen);
+      carryOpen = endOpenPair;
+      for (const sp of spans) {
+        if (!sp.isDlg) continue;
+        const cleaned = stripOuterQuotes(sp.text, pairs);
+        if (!cleaned) continue;
+        out.push({
+          raw: sp.text.trim(),
+          text: cleaned,
+          paraIdx: pIdx + 1,
+        });
       }
     }
     return out;
@@ -2691,6 +2715,7 @@ ${dialogueLangRule}
             <div class="srv-seg-group" data-group="selectMode">
               <button type="button" class="srv-seg-btn" data-val="paragraph">选段</button>
               <button type="button" class="srv-seg-btn" data-val="sentence">选句</button>
+              <button type="button" class="srv-seg-btn" data-val="dialogue">选对白</button>
               <button type="button" class="srv-seg-btn" data-val="word">精准选词</button>
             </div>
             <button type="button" class="srv-mini-btn" data-quick="undo">撤销</button>
@@ -2809,6 +2834,7 @@ ${dialogueLangRule}
         toggleCfgBtn.classList.remove('active');
         toggleCfgBtn.innerHTML = '<i class="fa-solid fa-gear"></i> 设置';
         populateVoiceSelects();
+        if (state.selectMode === 'dialogue') renderList();
       }
     });
 
@@ -2848,7 +2874,10 @@ ${dialogueLangRule}
       if (!state.selectedSet.size) return '';
       const idxs = Array.from(state.selectedSet).sort((a, b) => a - b);
       return idxs
-        .map((i) => state.items[i])
+        .map((i) => {
+          const it = state.items[i];
+          return typeof it === 'string' ? it : (it?.raw || it?.text || '');
+        })
         .filter(Boolean)
         .join('\n')
         .trim();
@@ -2894,20 +2923,24 @@ ${dialogueLangRule}
             : '可继续点选叠加下一块，点已选块可取消该块';
           goBtn.textContent = `生成并播放选中范围（${blockCnt} 块 · ${txt.length} 字）`;
         } else {
-          const unitLabel = state.selectMode === 'sentence' ? '句' : '段';
+          const unitLabel = state.selectMode === 'dialogue' ? '条对白' : (state.selectMode === 'sentence' ? '句' : '段');
           const cnt = state.selectedSet.size;
           countText.textContent = `已选 ${cnt} ${unitLabel} · ${txt.length} 字`;
-          hintText.textContent = `多选模式：点击继续增选或取消任意${unitLabel}`;
+          hintText.textContent = state.selectMode === 'dialogue'
+            ? `已自动提取 ${state.items.length} 条对白：点按勾选或取消任意对白`
+            : `多选模式：点击继续增选或取消任意${unitLabel}`;
           goBtn.textContent = `生成并播放选中范围（${cnt} ${unitLabel} · ${txt.length} 字）`;
         }
         goBtn.disabled = false;
       } else {
-        countText.textContent = '未选中';
+        countText.textContent = state.selectMode === 'dialogue' ? `共 ${state.items.length} 条对白` : '未选中';
         hintText.textContent = state.selectMode === 'word'
           ? '点起点再点终点圈出 1 块，可连续叠加多块（滑屏不误触）'
-          : `点击任意${state.selectMode === 'sentence' ? '句子' : '段落'}自由多选（滑屏不误触）`;
+          : (state.selectMode === 'dialogue'
+            ? (state.items.length ? '已自动提取引号内对白：点按勾选要朗读的对白（滑屏不误触）' : '未识别到引号对白，可在设置中调整引号规则或切换选段/选句')
+            : `点击任意${state.selectMode === 'sentence' ? '句子' : '段落'}自由多选（滑屏不误触）`);
         goBtn.disabled = true;
-        goBtn.textContent = '请先点选文本范围';
+        goBtn.textContent = state.selectMode === 'dialogue' ? '请先勾选要朗读的对白' : '请先点选文本范围';
       }
     }
 
@@ -2916,6 +2949,12 @@ ${dialogueLangRule}
         b.classList.toggle('active', b.dataset.val === state.selectMode);
       });
       nudgeBar.style.display = state.selectMode === 'word' ? 'flex' : 'none';
+      const last3Btn = overlay.querySelector('button[data-quick="last3"]');
+      if (last3Btn) {
+        last3Btn.textContent = state.selectMode === 'dialogue'
+          ? '最后3条'
+          : (state.selectMode === 'sentence' ? '最后3句' : '最后3段');
+      }
       bodyEl.innerHTML = '';
       state.selectedSet.clear();
       state.chunkUndoStack = [];
@@ -2944,6 +2983,50 @@ ${dialogueLangRule}
         }
         wrap.appendChild(frag);
         bodyEl.appendChild(wrap);
+      } else if (state.selectMode === 'dialogue') {
+        const latestCfg = getSettings();
+        const pairs = getActiveQuotePairs(
+          latestCfg.dialogueQuoteStyle || 'standard_and_corner',
+          latestCfg.customDialogueQuotes || ''
+        );
+        state.items = extractDialogueItems(rawText, pairs);
+        if (!state.items.length) {
+          const empty = document.createElement('div');
+          empty.className = 'srv-empty-tip';
+          empty.innerHTML = `
+            <div>当前消息未检测到引号对白（支持 “”、""、「」、『』 及自定义符号）。</div>
+            <div class="srv-empty-actions">
+              <button type="button" class="srv-mini-btn primary" data-empty-act="to-sentence">切到选句</button>
+              <button type="button" class="srv-mini-btn" data-empty-act="open-cfg">调整引号设置</button>
+            </div>
+          `;
+          bodyEl.appendChild(empty);
+        } else {
+          const frag = document.createDocumentFragment();
+          state.items.forEach((item, idx) => {
+            const div = document.createElement('div');
+            div.className = 'srv-chunk srv-chunk-dialogue';
+            div.dataset.idx = String(idx);
+            const check = document.createElement('span');
+            check.className = 'srv-dlg-check';
+            check.setAttribute('aria-hidden', 'true');
+            const badge = document.createElement('span');
+            badge.className = 'srv-chunk-idx';
+            badge.textContent = `#${idx + 1}`;
+            const paraTag = document.createElement('span');
+            paraTag.className = 'srv-chunk-para';
+            paraTag.textContent = `第${item.paraIdx}段`;
+            const textSpan = document.createElement('span');
+            textSpan.className = 'srv-dlg-text';
+            textSpan.textContent = item.text;
+            div.appendChild(check);
+            div.appendChild(badge);
+            div.appendChild(paraTag);
+            div.appendChild(textSpan);
+            frag.appendChild(div);
+          });
+          bodyEl.appendChild(frag);
+        }
       } else {
         state.items = state.selectMode === 'sentence' ? splitSentences(rawText) : splitParagraphs(rawText);
         const frag = document.createDocumentFragment();
@@ -3021,6 +3104,19 @@ ${dialogueLangRule}
         cfg.defaultSelectMode = state.selectMode;
         saveSettings();
         renderList();
+        return;
+      }
+      const emptyActBtn = e.target.closest('button[data-empty-act]');
+      if (emptyActBtn) {
+        const act = emptyActBtn.dataset.emptyAct;
+        if (act === 'to-sentence') {
+          state.selectMode = 'sentence';
+          cfg.defaultSelectMode = 'sentence';
+          saveSettings();
+          renderList();
+        } else if (act === 'open-cfg') {
+          toggleCfgBtn.click();
+        }
         return;
       }
       const quickBtn = e.target.closest('button[data-quick]');
@@ -3135,6 +3231,7 @@ ${dialogueLangRule}
     });
 
     function detectInsideQuotesSelection() {
+      if (state.selectMode === 'dialogue') return state.selectedSet.size > 0;
       if (state.selectMode !== 'word') return false;
       const ranges = getEffectiveWordRanges();
       if (!ranges.length) return false;
