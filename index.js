@@ -2598,6 +2598,7 @@ ${dialogueLangRule}
 
   function bindOverlayDismiss(overlay) {
     const prevFocus = document.activeElement;
+    const openedAt = Date.now();
     const close = () => {
       document.removeEventListener('keydown', onKey);
       overlay.remove();
@@ -2608,27 +2609,41 @@ ${dialogueLangRule}
     };
     document.addEventListener('keydown', onKey);
     overlay.addEventListener('click', (e) => {
-      if (e.target === overlay || e.target.closest('.srv-close-btn')) close();
+      e.stopPropagation();
+      if (e.target.closest('.srv-close-btn')) {
+        close();
+        return;
+      }
+      // 防止手机端触摸点透导致弹窗刚打开就被同一记 click 判定为点遮罩立即关闭
+      if (e.target === overlay && Date.now() - openedAt >= 260) {
+        close();
+      }
     });
     return close;
   }
 
   // ===== 独立设置弹窗（从侧边栏快捷进入） =====
   function openStandaloneSettingsModal() {
-    const overlay = document.createElement('div');
-    overlay.className = 'srv-overlay';
-    overlay.innerHTML = `
-      <div class="srv-drawer" role="dialog" aria-modal="true" aria-label="选段语音设置">
-        <div class="srv-header">
-          <div class="srv-title"><i class="fa-solid fa-sliders"></i> 选段语音 · 设置</div>
-          <button type="button" class="srv-close-btn" title="关闭">×</button>
+    try {
+      document.querySelectorAll('.srv-overlay').forEach((n) => n.remove());
+      const overlay = document.createElement('div');
+      overlay.className = 'srv-overlay';
+      overlay.innerHTML = `
+        <div class="srv-drawer" role="dialog" aria-modal="true" aria-label="选段语音设置">
+          <div class="srv-header">
+            <div class="srv-title"><i class="fa-solid fa-sliders"></i> 选段语音 · 设置</div>
+            <button type="button" class="srv-close-btn" title="关闭">×</button>
+          </div>
+          <div class="srv-view srv-cfg-host"></div>
         </div>
-        <div class="srv-view srv-cfg-host"></div>
-      </div>
-    `;
-    buildConfigView(overlay.querySelector('.srv-cfg-host'));
-    bindOverlayDismiss(overlay);
-    document.body.appendChild(overlay);
+      `;
+      buildConfigView(overlay.querySelector('.srv-cfg-host'));
+      bindOverlayDismiss(overlay);
+      document.body.appendChild(overlay);
+    } catch (err) {
+      console.error('[st-range-voice] openStandaloneSettingsModal failed:', err);
+      notify('error', `打开设置弹窗失败：${err?.message || err}（可改用扩展栏内的“原地展开设置”）`);
+    }
   }
 
   // ===== 手机端独立选区抽屉（内嵌设置切换） =====
@@ -3174,7 +3189,7 @@ ${dialogueLangRule}
     });
   }
 
-  // ===== 酒馆扩展侧边栏精简入口 =====
+  // ===== 酒馆扩展侧边栏精简入口（兼容原生 SillyTavern 手机端折叠兜底 + 原地展开设置） =====
   function mountSettingsPanel() {
     const container = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
     if (!container || document.getElementById('srv-settings-drawer')) return;
@@ -3194,14 +3209,36 @@ ${dialogueLangRule}
           </label>
           <div class="srv-cache-stats-label" style="font-size:12px;color:#93c5fd;">正在统计音频缓存...</div>
           <div class="srv-row-btns">
-            <button type="button" class="menu_button" id="srv-ext-open-cfg">打开语音设置（引擎 / 语速 / 音色 / 清理）</button>
+            <button type="button" class="menu_button" id="srv-ext-open-cfg">打开语音设置（弹窗）</button>
+            <button type="button" class="menu_button" id="srv-ext-inline-cfg">原地展开设置（防弹窗拦截）</button>
             <button type="button" class="menu_button" id="srv-ext-clear-all">一键清空全部音频</button>
           </div>
+          <div class="srv-inline-cfg-host" style="display:none;margin-top:8px;"></div>
         </div>
       </div>
     `;
     container.appendChild(wrapper);
     refreshAllCacheStatsUI();
+
+    // 兜底：部分原生酒馆手机端/主题不会接管动态追加的 inline-drawer 折叠事件
+    const drawerHeader = wrapper.querySelector('.inline-drawer-toggle');
+    const drawerContent = wrapper.querySelector('.inline-drawer-content');
+    const drawerIcon = wrapper.querySelector('.inline-drawer-icon');
+    drawerHeader?.addEventListener('click', () => {
+      if (!drawerContent) return;
+      const beforeDisplay = getComputedStyle(drawerContent).display;
+      setTimeout(() => {
+        const afterDisplay = getComputedStyle(drawerContent).display;
+        if (afterDisplay === beforeDisplay) {
+          const open = afterDisplay === 'none';
+          drawerContent.style.display = open ? 'block' : 'none';
+          if (drawerIcon) {
+            drawerIcon.classList.toggle('down', !open);
+            drawerIcon.classList.toggle('up', open);
+          }
+        }
+      }, 60);
+    });
 
     wrapper.querySelector('#srv-ext-enabled').addEventListener('change', (e) => {
       const c = getSettings();
@@ -3210,8 +3247,30 @@ ${dialogueLangRule}
       if (c.enabled) injectMessageButtons();
       else document.querySelectorAll('.srv-msg-btn').forEach((n) => n.remove());
     });
-    wrapper.querySelector('#srv-ext-open-cfg').addEventListener('click', openStandaloneSettingsModal);
-    wrapper.querySelector('#srv-ext-clear-all').addEventListener('click', async () => {
+    wrapper.querySelector('#srv-ext-open-cfg').addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openStandaloneSettingsModal();
+    });
+    const inlineHost = wrapper.querySelector('.srv-inline-cfg-host');
+    let inlineBuilt = false;
+    wrapper.querySelector('#srv-ext-inline-cfg').addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!inlineHost) return;
+      const show = inlineHost.style.display === 'none';
+      inlineHost.style.display = show ? 'block' : 'none';
+      e.currentTarget.textContent = show ? '收起原地设置' : '原地展开设置（防弹窗拦截）';
+      if (show && !inlineBuilt) {
+        inlineBuilt = true;
+        buildConfigView(inlineHost);
+      } else if (show) {
+        refreshAllCacheStatsUI();
+      }
+    });
+    wrapper.querySelector('#srv-ext-clear-all').addEventListener('click', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       const items = await cacheListMeta();
       const bytes = items.reduce((s, x) => s + x.size, 0);
       const ok = await cacheClear();
@@ -3258,8 +3317,11 @@ ${dialogueLangRule}
         if (ev) ctx.eventSource.on(ev, () => scheduleAutoCleanup());
       }
     }
+    document.getElementById('extensions-settings-button')?.addEventListener('click', () => {
+      setTimeout(() => { mountSettingsPanel(); refreshAllCacheStatsUI(); }, 120);
+    });
     setTimeout(() => { mountSettingsPanel(); refreshAllCacheStatsUI(); }, 1500);
-    console.log('[st-range-voice] loaded v2.2.4');
+    console.log('[st-range-voice] loaded v2.2.5');
   }
 
   function waitForReady(tries = 0) {
