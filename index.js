@@ -54,7 +54,9 @@
   ];
 
   const DEFAULT_SETTINGS = {
-    enabled: true,
+    enabled: true, // 是否显示消息栏耳机图标（默认开启）
+    showFloatBall: true, // 是否显示可拖动悬浮球（默认开启）
+    floatBallPos: { x: null, y: null }, // 悬浮球记忆位置
     // TTS 引擎（默认 Latent Audio，兼容任意 OpenAI /v1/audio/speech）
     ttsBaseUrl: DEFAULT_TTS_URL,
     ttsApiKey: '',
@@ -2376,6 +2378,22 @@ ${dialogueLangRule}
         </div>
 
         <div class="srv-card">
+          <div class="srv-card-title"><span>入口与显示（防插件冲突）</span></div>
+          <label class="srv-check-row">
+            <input type="checkbox" data-k="enabled"> 显示消息栏耳机图标
+          </label>
+          <label class="srv-check-row">
+            <input type="checkbox" data-k="showFloatBall"> 显示可拖动悬浮球（点击朗读当前/最新 AI 楼层）
+          </label>
+          <div style="font-size:11.5px;opacity:0.75;line-height:1.45;">
+            左下角魔棒菜单「选段配音」默认常驻，若消息栏耳机图标与其他插件冲突，可关闭耳机图标改用悬浮球或魔棒唤出。
+          </div>
+          <div class="srv-row-btns">
+            <button type="button" class="srv-mini-btn" data-act="reset-fab-pos">重置悬浮球位置</button>
+          </div>
+        </div>
+
+        <div class="srv-card">
           <div class="srv-card-title"><span>音频缓存与自动清理</span></div>
           <div class="srv-cache-stats-label" style="font-size:12px;color:#93c5fd;">正在统计...</div>
           <label class="srv-check-row">
@@ -2416,6 +2434,8 @@ ${dialogueLangRule}
       return el.type === 'checkbox' ? el.checked : el.value.trim();
     };
 
+    setVal('enabled', cfg.enabled !== false);
+    setVal('showFloatBall', cfg.showFloatBall !== false);
     setVal('ttsBaseUrl', cfg.ttsBaseUrl || DEFAULT_TTS_URL);
     setVal('ttsApiKey', cfg.ttsApiKey || '');
     setVal('ttsModel', cfg.ttsModel || 'tts-1');
@@ -2515,6 +2535,19 @@ ${dialogueLangRule}
       if (!silent) notify('success', '配置已保存');
     };
 
+    container.querySelector('[data-k="enabled"]')?.addEventListener('change', (e) => {
+      const c = getSettings();
+      c.enabled = Boolean(e.target.checked);
+      saveSettings();
+      syncEntryVisibility();
+    });
+    container.querySelector('[data-k="showFloatBall"]')?.addEventListener('change', (e) => {
+      const c = getSettings();
+      c.showFloatBall = Boolean(e.target.checked);
+      saveSettings();
+      syncEntryVisibility();
+    });
+
     renderVoiceList();
     refreshAllCacheStatsUI();
 
@@ -2524,6 +2557,14 @@ ${dialogueLangRule}
       const act = btn.dataset.act;
       if (act === 'save-config') {
         persistFromForm(false);
+      } else if (act === 'reset-fab-pos') {
+        const c = getSettings();
+        c.floatBallPos = { x: null, y: null };
+        c.showFloatBall = true;
+        saveSettings();
+        setVal('showFloatBall', true);
+        syncEntryVisibility();
+        notify('info', '已重置悬浮球到默认位置');
       } else if (act === 'sync-voices') {
         persistFromForm(true);
         await syncLatentVoices(false);
@@ -2620,14 +2661,25 @@ ${dialogueLangRule}
     });
   }
 
+  function closeAllOverlays() {
+    document.querySelectorAll('.srv-overlay').forEach((n) => {
+      if (typeof n._srvClose === 'function') n._srvClose();
+      else n.remove();
+    });
+  }
+
   function bindOverlayDismiss(overlay) {
     const prevFocus = document.activeElement;
     const openedAt = Date.now();
+    let closed = false;
     const close = () => {
+      if (closed) return;
+      closed = true;
       document.removeEventListener('keydown', onKey);
       overlay.remove();
       try { prevFocus?.focus?.(); } catch (_) {}
     };
+    overlay._srvClose = close;
     const onKey = (e) => {
       if (e.key === 'Escape') close();
     };
@@ -2649,7 +2701,7 @@ ${dialogueLangRule}
   // ===== 独立设置弹窗（从侧边栏快捷进入） =====
   function openStandaloneSettingsModal() {
     try {
-      document.querySelectorAll('.srv-overlay').forEach((n) => n.remove());
+      closeAllOverlays();
       const overlay = document.createElement('div');
       overlay.className = 'srv-overlay';
       overlay.innerHTML = `
@@ -2672,11 +2724,13 @@ ${dialogueLangRule}
 
   // ===== 手机端独立选区抽屉（内嵌设置切换） =====
   function openRangeDrawer(mesEl) {
-    const rawText = extractCleanMessageText(mesEl);
-    if (!rawText) {
-      notify('warning', '该条消息没有可朗读的文本');
-      return;
-    }
+    try {
+      const rawText = extractCleanMessageText(mesEl);
+      if (!rawText) {
+        notify('warning', '该条消息没有可朗读的文本');
+        return;
+      }
+      closeAllOverlays();
     // 打开抽屉瞬间即锁定所属对话与内容指纹，防异步切换错归属
     const capturedChatId = getCurrentChatId() || 'default_chat';
     const capturedMesFp = resolveMessageFingerprint(mesEl, rawText);
@@ -3262,12 +3316,231 @@ ${dialogueLangRule}
 
     renderList();
     document.body.appendChild(overlay);
+    } catch (err) {
+      console.error('[st-range-voice] openRangeDrawer failed:', err);
+      notify('error', `打开选段抽屉失败：${err?.message || err}`);
+    }
+  }
+
+  // ===== 快捷入口（悬浮球 & 左下角魔棒）：定位当前可视或最新 AI 楼层 =====
+  function pickTargetMessageForQuickOpen() {
+    const nodes = Array.from(document.querySelectorAll('#chat .mes'));
+    if (!nodes.length) return null;
+    const chatRect = document.getElementById('chat')?.getBoundingClientRect();
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    const topBound = Math.max(0, chatRect ? chatRect.top : 0) + 32;
+    const bottomBound = Math.min(vh, chatRect ? chatRect.bottom : vh) - 32;
+    let fallback = null;
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const mes = nodes[i];
+      if (mes.getAttribute('is_user') === 'true') continue;
+      if (mes.getAttribute('is_system') === 'true') continue;
+      const rect = mes.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      const inView = rect.bottom > topBound && rect.top < bottomBound;
+      if (inView) {
+        if (extractCleanMessageText(mes)) return mes;
+      } else if (!fallback && extractCleanMessageText(mes)) {
+        fallback = mes;
+      }
+    }
+    return fallback;
+  }
+
+  function openRangeDrawerForLatest() {
+    const target = pickTargetMessageForQuickOpen();
+    if (!target) {
+      notify('warning', '当前对话暂无可朗读的 AI 消息');
+      return;
+    }
+    openRangeDrawer(target);
+  }
+
+  // ===== 可拖动悬浮球 =====
+  let floatBallResizeBound = false;
+  function clampFloatBallPosition(el, x, y) {
+    const margin = 8;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 360;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 640;
+    const w = el.offsetWidth || 44;
+    const h = el.offsetHeight || 44;
+    return {
+      x: Math.max(margin, Math.min(vw - w - margin, Math.round(x))),
+      y: Math.max(margin, Math.min(vh - h - margin, Math.round(y))),
+    };
+  }
+
+  function applyFloatBallPosition(el) {
+    const cfg = getSettings();
+    const pos = cfg.floatBallPos;
+    if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+      const clamped = clampFloatBallPosition(el, pos.x, pos.y);
+      el.style.left = `${clamped.x}px`;
+      el.style.top = `${clamped.y}px`;
+      el.style.right = 'auto';
+      el.style.bottom = 'auto';
+    } else {
+      el.style.left = '';
+      el.style.top = '';
+      el.style.right = '14px';
+      el.style.bottom = '136px';
+    }
+  }
+
+  function syncFloatBall() {
+    const cfg = getSettings();
+    const existing = document.getElementById('srv-float-ball');
+    if (cfg.showFloatBall === false) {
+      if (existing) existing.remove();
+      return;
+    }
+    if (existing) {
+      applyFloatBallPosition(existing);
+      return;
+    }
+    const fab = document.createElement('button');
+    fab.id = 'srv-float-ball';
+    fab.type = 'button';
+    fab.className = 'srv-fab';
+    fab.title = '选段配音（点击朗读当前/最新楼层，可拖动）';
+    fab.setAttribute('aria-label', '选段配音悬浮球');
+    fab.innerHTML = '<i class="fa-solid fa-headphones"></i>';
+
+    let dragging = false;
+    let moved = false;
+    let activePid = null;
+    let startX = 0;
+    let startY = 0;
+    let originX = 0;
+    let originY = 0;
+    let lastPos = null;
+    let suppressClickUntil = 0;
+
+    fab.addEventListener('pointerdown', (e) => {
+      if (e.isPrimary === false) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (dragging) return;
+      dragging = true;
+      moved = false;
+      activePid = e.pointerId;
+      startX = e.clientX;
+      startY = e.clientY;
+      const rect = fab.getBoundingClientRect();
+      originX = rect.left;
+      originY = rect.top;
+      lastPos = clampFloatBallPosition(fab, originX, originY);
+      try { fab.setPointerCapture(e.pointerId); } catch (_) {}
+    });
+
+    fab.addEventListener('pointermove', (e) => {
+      if (!dragging || e.pointerId !== activePid) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) > 8) {
+        moved = true;
+        fab.classList.add('srv-fab-dragging');
+      }
+      if (!moved) return;
+      const next = clampFloatBallPosition(fab, originX + dx, originY + dy);
+      lastPos = next;
+      fab.style.left = `${next.x}px`;
+      fab.style.top = `${next.y}px`;
+      fab.style.right = 'auto';
+      fab.style.bottom = 'auto';
+    });
+
+    const resetDragState = (revert) => {
+      dragging = false;
+      activePid = null;
+      fab.classList.remove('srv-fab-dragging');
+      if (revert) applyFloatBallPosition(fab);
+    };
+
+    const finishDrag = (e) => {
+      if (!dragging || e.pointerId !== activePid) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      const wasDragged = moved || Math.hypot(dx, dy) > 8;
+      if (wasDragged) {
+        lastPos = clampFloatBallPosition(fab, originX + dx, originY + dy);
+      }
+      try { fab.releasePointerCapture(e.pointerId); } catch (_) {}
+      resetDragState(false);
+      if (wasDragged && lastPos) {
+        suppressClickUntil = Date.now() + 400;
+        const c = getSettings();
+        c.floatBallPos = lastPos;
+        saveSettings();
+        applyFloatBallPosition(fab);
+      }
+    };
+    fab.addEventListener('pointerup', finishDrag);
+    fab.addEventListener('pointercancel', (e) => {
+      if (!dragging || e.pointerId !== activePid) return;
+      resetDragState(true);
+    });
+    fab.addEventListener('lostpointercapture', () => {
+      if (dragging) resetDragState(true);
+    });
+    fab.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (Date.now() < suppressClickUntil) return;
+      openRangeDrawerForLatest();
+    });
+
+    document.body.appendChild(fab);
+    applyFloatBallPosition(fab);
+
+    if (!floatBallResizeBound) {
+      floatBallResizeBound = true;
+      window.addEventListener('resize', () => {
+        const el = document.getElementById('srv-float-ball');
+        if (el) applyFloatBallPosition(el);
+      });
+    }
+  }
+
+  // ===== 左下角魔棒扩展菜单入口（默认开启，兜底防冲突） =====
+  function mountWandMenuItem() {
+    const menu = document.getElementById('extensionsMenu');
+    if (!menu || document.getElementById('srv-wand-menu-item')) return;
+    const item = document.createElement('button');
+    item.id = 'srv-wand-menu-item';
+    item.type = 'button';
+    item.className = 'list-group-item flex-container flexGap5 interactable';
+    item.title = '打开选段配音（朗读当前/最新 AI 楼层）';
+    item.innerHTML = '<i class="fa-solid fa-headphones extensionsMenuExtensionButton"></i><span>选段配音</span>';
+    item.addEventListener('click', () => {
+      setTimeout(() => openRangeDrawerForLatest(), 30);
+    });
+    menu.appendChild(item);
+  }
+
+  function syncEntryVisibility() {
+    const c = getSettings();
+    const showMsg = c.enabled !== false;
+    const showFab = c.showFloatBall !== false;
+    if (showMsg) injectMessageButtons();
+    else document.querySelectorAll('.srv-msg-btn').forEach((n) => n.remove());
+    syncFloatBall();
+    mountWandMenuItem();
+    const extEnabled = document.getElementById('srv-ext-enabled');
+    if (extEnabled) extEnabled.checked = showMsg;
+    const extFab = document.getElementById('srv-ext-fab');
+    if (extFab) extFab.checked = showFab;
+    document.querySelectorAll('.srv-config-scroll [data-k="enabled"]').forEach((el) => {
+      if (el.type === 'checkbox') el.checked = showMsg;
+    });
+    document.querySelectorAll('.srv-config-scroll [data-k="showFloatBall"]').forEach((el) => {
+      if (el.type === 'checkbox') el.checked = showFab;
+    });
   }
 
   // ===== 注入消息操作栏按钮 =====
   function injectMessageButtons() {
     const cfg = getSettings();
-    if (!cfg.enabled) return;
+    if (cfg.enabled === false) return;
     document.querySelectorAll('#chat .mes').forEach((mes) => {
       if (mes.getAttribute('is_user') === 'true') return;
       const bar = mes.querySelector('.mes_buttons');
@@ -3302,7 +3575,10 @@ ${dialogueLangRule}
       <div class="inline-drawer-content">
         <div class="srv-ext-box">
           <label class="srv-check-row">
-            <input type="checkbox" id="srv-ext-enabled" ${cfg.enabled ? 'checked' : ''}> 启用消息栏选段配音按钮
+            <input type="checkbox" id="srv-ext-enabled" ${cfg.enabled !== false ? 'checked' : ''}> 显示消息栏耳机图标
+          </label>
+          <label class="srv-check-row">
+            <input type="checkbox" id="srv-ext-fab" ${cfg.showFloatBall !== false ? 'checked' : ''}> 显示可拖动悬浮球
           </label>
           <div class="srv-cache-stats-label" style="font-size:12px;color:#93c5fd;">正在统计音频缓存...</div>
           <div class="srv-row-btns">
@@ -3341,8 +3617,13 @@ ${dialogueLangRule}
       const c = getSettings();
       c.enabled = e.target.checked;
       saveSettings();
-      if (c.enabled) injectMessageButtons();
-      else document.querySelectorAll('.srv-msg-btn').forEach((n) => n.remove());
+      syncEntryVisibility();
+    });
+    wrapper.querySelector('#srv-ext-fab')?.addEventListener('change', (e) => {
+      const c = getSettings();
+      c.showFloatBall = e.target.checked;
+      saveSettings();
+      syncEntryVisibility();
     });
     wrapper.querySelector('#srv-ext-open-cfg').addEventListener('click', (e) => {
       e.preventDefault();
@@ -3381,7 +3662,7 @@ ${dialogueLangRule}
     const cfg = getSettings();
     applyPlaybackRate(cfg.playbackRate);
     mountSettingsPanel();
-    injectMessageButtons();
+    syncEntryVisibility();
 
     const chatEl = document.getElementById('chat');
     if (chatEl) {
@@ -3405,7 +3686,7 @@ ${dialogueLangRule}
         if (ev) {
           ctx.eventSource.on(ev, () => setTimeout(() => {
             mountSettingsPanel();
-            injectMessageButtons();
+            syncEntryVisibility();
             refreshAllCacheStatsUI();
           }, 150));
         }
@@ -3417,8 +3698,11 @@ ${dialogueLangRule}
     document.getElementById('extensions-settings-button')?.addEventListener('click', () => {
       setTimeout(() => { mountSettingsPanel(); refreshAllCacheStatsUI(); }, 120);
     });
-    setTimeout(() => { mountSettingsPanel(); refreshAllCacheStatsUI(); }, 1500);
-    console.log('[st-range-voice] loaded v2.2.5');
+    document.getElementById('extensionsMenuButton')?.addEventListener('click', () => {
+      setTimeout(() => mountWandMenuItem(), 40);
+    });
+    setTimeout(() => { mountSettingsPanel(); syncEntryVisibility(); refreshAllCacheStatsUI(); }, 1500);
+    console.log('[st-range-voice] loaded v2.2.7');
   }
 
   function waitForReady(tries = 0) {

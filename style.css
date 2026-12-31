@@ -56,7 +56,7 @@
   max-width: 680px;
   height: 88vh;
   height: 88dvh;
-  max-height: 840px;
+  max-height: calc(100dvh - 16px);
   background: #17191f;
   color: #e8ebf2;
   border-radius: 16px 16px 0 0;
@@ -702,4 +702,38 @@
   flex-direction: column;
   gap: 8px;
   font-size: 12.5px;
+}
+
+/* 可拖动悬浮球（防插件冲突的独立入口） */
+.srv-fab {
+  position: fixed;
+  right: 14px;
+  bottom: 136px;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: 1px solid rgba(147, 197, 253, 0.55);
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.92), rgba(59, 130, 246, 0.88));
+  color: #ffffff;
+  font-size: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  z-index: 2147482990;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+.srv-fab:active {
+  transform: scale(0.94);
+}
+.srv-fab.srv-fab-dragging {
+  cursor: grabbing;
+  transform: scale(1.06);
+  box-shadow: 0 10px 28px rgba(37, 99, 235, 0.55);
 }
